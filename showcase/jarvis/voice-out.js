@@ -34,11 +34,75 @@
     return ac;
   };
 
-  const pcm = (b64, rate) => {
+  // Pitch-preserving WSOLA time-stretch for mono Float32 PCM (`speed > 1.01`, e.g. 1.25x..2x).
+  // Uses a 20 ms Hann window with 50% overlap and normalized cross-correlation search (±4 ms)
+  // so accelerated Live voice keeps its natural vocal pitch without chipmunk distortion.
+  const timeScale = (input, rate, speed) => {
+    const spd = Math.min(2.25, Math.max(1, Number(speed) || 1));
+    if (spd <= 1.01 || input.length < 512) return input;
+    const win = Math.max(256, Math.min(Math.round(rate * 0.022), input.length >> 1)) & ~1;
+    const hopOut = win >> 1;
+    const hopIn = hopOut * spd;
+    const search = Math.max(32, Math.round(rate * 0.004));
+    const outLen = Math.max(hopOut, Math.ceil(input.length / spd));
+    const out = new Float32Array(outLen);
+    const norm = new Float32Array(outLen);
+    const hann = new Float32Array(win);
+    for (let i = 0; i < win; i++) hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (win - 1)));
+
+    // Seed first frame directly.
+    const firstEnd = Math.min(win, input.length, outLen);
+    for (let i = 0; i < firstEnd; i++) {
+      const w = hann[i];
+      out[i] += input[i] * w;
+      norm[i] += w;
+    }
+
+    let inPos = hopIn;
+    let outPos = hopOut;
+    let prevIn = 0;
+    while (outPos + hopOut <= outLen && Math.round(inPos) + win <= input.length) {
+      const target = Math.round(inPos);
+      // Natural continuation reference from the previous placed window.
+      const ref = Math.min(prevIn + hopOut, input.length - hopOut);
+      const lo = Math.max(0, target - search);
+      const hi = Math.min(input.length - win, target + search);
+      let best = target;
+      let bestScore = -Infinity;
+      for (let cand = lo; cand <= hi; cand += 2) {
+        let dot = 0, eA = 1e-6, eB = 1e-6;
+        for (let k = 0; k < hopOut; k += 2) {
+          const a = input[ref + k];
+          const b = input[cand + k];
+          dot += a * b;
+          eA += a * a;
+          eB += b * b;
+        }
+        const score = dot / Math.sqrt(eA * eB);
+        if (score > bestScore) { bestScore = score; best = cand; }
+      }
+      const len = Math.min(win, outLen - outPos, input.length - best);
+      for (let i = 0; i < len; i++) {
+        const w = hann[i];
+        out[outPos + i] += input[best + i] * w;
+        norm[outPos + i] += w;
+      }
+      prevIn = best;
+      inPos += hopIn;
+      outPos += hopOut;
+    }
+    for (let i = 0; i < outLen; i++) {
+      if (norm[i] > 1e-4) out[i] /= norm[i];
+    }
+    return out;
+  };
+
+  const pcm = (b64, rate, speed = 1) => {
     const raw = atob(b64), n = raw.length >> 1, f = new Float32Array(n);
     for (let i = 0; i < n; i++) { let v = raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8); if (v > 32767) v -= 65536; f[i] = v / 32768; }
-    const b = ac.createBuffer(1, Math.max(1, n), rate);
-    b.getChannelData(0).set(f);
+    const samples = speed > 1.01 ? timeScale(f, rate, speed) : f;
+    const b = ac.createBuffer(1, Math.max(1, samples.length), rate);
+    b.getChannelData(0).set(samples);
     return b;
   };
 
@@ -54,7 +118,7 @@
   const play = (m) => {
     const a = ctx();
     if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
-    const b = pcm(m.pcm, m.rate || 44100), s = a.createBufferSource();
+    const b = pcm(m.pcm, m.rate || 44100, m.speed || 1), s = a.createBufferSource();
     s.buffer = b; s.connect(out);
     const now = a.currentTime;
     // A new reply fades in over 30 ms (a replaced reply's tail never plays at full level).

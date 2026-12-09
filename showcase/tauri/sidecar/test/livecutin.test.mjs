@@ -83,5 +83,37 @@ const setup = async () => {
   call.hangUp();
 }
 
+{ // Half-Duplex (duplex: false): loud audio while Jarvis speaks NEVER interrupts and sends digital silence upstream.
+  const t = fakeTransport();
+  const uis = [];
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'You are Jarvis.', duplex: false }),
+    ui: (m) => uis.push(m), send: () => {}, ask: async () => null, toClassic: () => {},
+    duplex: false,
+  });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  s.server(her('AAAA'));
+  const loudFrame = frame(0.4, 60);
+  for (let i = 0; i < 6; i++) call.pcm(loudFrame, 0.95, 1.0);
+  assert.ok(!uis.some((m) => m.kind === 'speech' && m.stop), 'Half-Duplex never cuts in during speech');
+  const sentAudio = s.sent.filter((m) => m.realtime?.audio).map((m) => m.realtime.audio.data);
+  assert.equal(sentAudio.length, 6);
+  assert.ok(sentAudio.every((b64) => Buffer.from(b64, 'base64').every((byte) => byte === 0)), 'Half-Duplex sends pure silence while playing');
+  call.hangUp();
+}
+
+{ // Full-Duplex with RNNoise active ratio: single-frame spike (low active ratio) is gated out during playback, while sustained active speech cuts in.
+  const { s, call, speech } = await setup();
+  s.server(her('AAAA'));
+  const loudFrame = frame(0.3, 60);
+  for (let i = 0; i < 6; i++) call.pcm(loudFrame, 0.90, 0.10);
+  assert.ok(!speech().some((m) => m.stop), 'low active ratio (transient spike) does not cut in');
+  for (let i = 0; i < 4; i++) call.pcm(loudFrame, 0.90, 0.80);
+  assert.deepEqual(speech().at(-1), { kind: 'speech', stop: true }, 'sustained high VAD + active ratio cuts in');
+  call.hangUp();
+}
+
 console.log('live cut-in tests passed');
 process.exit(0);

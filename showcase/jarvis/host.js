@@ -5,6 +5,10 @@
 (() => {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) return;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
   const send = (msg) => invoke('sidecar_send', { msg }).catch(() => {});
   const typing = (on) => invoke('set_typing', { on }).catch(() => {});
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
@@ -84,7 +88,9 @@
   Object.assign(field.style, { position: 'fixed', left: '0', top: '0', width: '1px', height: '1px', opacity: '0', pointerEvents: 'none' });
   // Its name is its look's (the sidecar's LOOKS).
   const NAMES = { jarvis: 'JARVIS', glayos: 'GlayOS', ultren: 'Ultren', sarah: 'Sarah', adrian: 'Adrian', rita: 'Rita X' };
-  field.setAttribute('aria-label', 'Message for Jarvis');
+  let currentLook = 'jarvis';
+  const fieldLabel = () => t('ov.messageFor', 'Message for {name}', { name: NAMES[currentLook] ?? NAMES.jarvis });
+  field.setAttribute('aria-label', fieldLabel());
   field.autocomplete = 'off'; field.spellcheck = false;
   document.addEventListener('DOMContentLoaded', () => document.body.appendChild(field));
   if (document.body) document.body.appendChild(field);
@@ -117,8 +123,9 @@
     if (m.bar && bar && !m.mask && !m.choices) {
       // What it's saying stays up while you type: only what's sent interrupts it.
       ask = { id: m.id, bar: true, h: { close: () => bar.close(), focus() {} }, choices: null, sel: -1, label: null };
+      const rawPh = m.prompt || m.placeholder || '';
       bar.open({
-        placeholder: m.prompt || m.placeholder || '', value: m.value || '', label: field.getAttribute('aria-label'), cursor,
+        placeholder: rawPh ? tr(rawPh) : '', value: m.value || '', label: field.getAttribute('aria-label'), cursor,
         onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onLeft: () => finishAsk(null),
       });
       focusField();
@@ -128,14 +135,17 @@
     field.value = '';
     field.type = m.mask ? 'password' : 'text';
     // The question goes in the placeholder, so the bubble reads "Paste your API key…" until you type.
-    const question = m.prompt || m.placeholder || '';
+    const question = tr(m.prompt || m.placeholder || '');
     // A yes/no: Allow answers yes, any other button no. The field only takes keys then (Y, N, Tab, arrows, Enter).
-    const choices = Array.isArray(m.choices) && m.choices.length ? m.choices.map(String) : null;
+    const choices = Array.isArray(m.choices) && m.choices.length ? m.choices.map((c) => tr(String(c))) : null;
     const h = capR() && choices && !m.mask
       ? N().prompt(question, choices, (i) => finishAsk(i === 0 ? 'yes' : null))
       : a.prompt({ placeholder: question, mask: m.mask, onPress: focusField, choices, onChoose: (i) => finishAsk(i === 0 ? 'yes' : null) });
     ask = { id: m.id, h, choices, sel: -1, label: null };
-    if (choices) { ask.label = field.getAttribute('aria-label'); field.setAttribute('aria-label', `${question} Press Y to allow or N to decline.`); }
+    if (choices) {
+      ask.label = field.getAttribute('aria-label');
+      field.setAttribute('aria-label', I18N()?.getLang() === 'pt-BR' ? `${question} Pressione S ou Y para permitir, ou N para recusar.` : `${question} Press Y to allow or N to decline.`);
+    }
     focusField();
   };
   // The bubble draws the caret where the field has it, so moving back to fix a word shows where typing goes.
@@ -149,7 +159,7 @@
       if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
       e.preventDefault();
       const n = ask.choices.length, key = e.key.toLowerCase();
-      if (key === 'y') finishAsk('yes');
+      if (key === 'y' || (key === 's' && I18N()?.getLang() === 'pt-BR')) finishAsk('yes');
       else if (key === 'n' || key === 'escape') finishAsk(null);
       else if (key === 'tab' || key === 'arrowright' || key === 'arrowleft') {
         const back = key === 'arrowleft' || (key === 'tab' && e.shiftKey);
@@ -180,7 +190,7 @@
   };
   // The card opens just past the cursor and the Sidekick beside it.
   const near = () => (cursor ? { cursor, buddy: getAgent()?.pos } : null);
-  const webStatus = (anim) => (anim.variant === 'fetch' && anim.detail ? `Reading ${anim.detail}` : 'Searching the web');
+  const webStatus = (anim) => (anim.variant === 'fetch' && anim.detail ? tr(`Reading ${anim.detail}`) : t('ov.searchingWeb', 'Searching the web'));
   const jobs = [];
   let current = null;
   const MOODS = { hype: 'happy', wave: 'happy', upset: 'annoyed', remind: 'concerned', motivate: 'determined' };
@@ -192,8 +202,8 @@
   if (Jarvis.notch) Jarvis.notch._busy = () => responding;
   const toolWords = (anim) => {
     if (anim.tool === 'web') return webStatus(anim);
-    const w = [anim.label, anim.detail].filter(Boolean).join(' ');
-    return w ? w[0].toUpperCase() + w.slice(1) : 'Working';
+    const w = [anim.label && tr(anim.label), anim.detail && tr(anim.detail)].filter(Boolean).join(' ');
+    return w ? w[0].toUpperCase() + w.slice(1) : t('ov.working', 'Working');
   };
   const endTalk = () => { speech?.end(); thought?.end(); speech = thought = null; };
   // Auto-listen: a spoken question answered with a question. Once the bubble has typed it out and the voice has said
@@ -303,9 +313,12 @@
         thought.append(e.text);
         break;
       case 'text': {
-        if (listen?.open) break;
+        if (listen?.open) {
+          if (liveOn) { listen.close(); listen = null; }
+          else break;
+        }
         if (research) {
-          if (research === 'looking') { research = 'writing'; panel()?.status('Writing it up'); }
+          if (research === 'looking') { research = 'writing'; panel()?.status(t('ov.writingItUp', 'Writing it up')); }
           panel()?.append(e.text);
           break;
         }
@@ -314,8 +327,9 @@
           if (LISTY.test(spoken + e.text)) {
             const so = (spoken + e.text).replace(/^\s+/, '');
             spoken = ''; research = 'writing';
-            N().reset(); N().tool('Writing it up');
-            panel()?.open({ status: 'Writing it up', near: near() }).append(so);
+            const writing = t('ov.writingItUp', 'Writing it up');
+            N().reset(); N().tool(writing);
+            panel()?.open({ status: writing, near: near() }).append(so);
             break;
           }
           nextMood = null;
@@ -328,7 +342,7 @@
           const so = (spoken + e.text).replace(/^\s+/, '');
           speech.end(); a.hush(); speech = null; spoken = '';
           research = 'writing';
-          panel()?.open({ status: 'Writing it up', near: near() }).append(so);
+          panel()?.open({ status: t('ov.writingItUp', 'Writing it up'), near: near() }).append(so);
           break;
         }
         let text = e.text;
@@ -369,7 +383,7 @@
       // A drawing's next segment (beats with their places already on screen), or clearing what's drawn.
       case 'draw':
         endTalk();
-        if (notchOn()) N().yieldTo('Showing you');
+        if (notchOn()) N().yieldTo(t('ov.showingYou', 'Showing you'));
         Jarvis.ink?.play(e);
         break;
       case 'ink_clear': Jarvis.ink?.clear(e); break;
@@ -405,27 +419,29 @@
         responding = false;
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
-        if (research) panel()?.end(fromWeb ? 'From the web' : 'Answer');
+        if (research) panel()?.end(fromWeb ? t('ov.fromWeb', 'From the web') : t('ov.answer', 'Answer'));
         research = waveTurn = false;
         endTalk();
         if (notchOn()) N().done({ speech: e.speech });
         if (e.listen) waitThenListen(e.listen);
         reportSaid(e.speech);
         break;
-      case 'error':
+      case 'error': {
+        const msg = tr(e.message);
         dropAutoListen();
         responding = false;
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
-        if (research) panel()?.fail(e.message);
+        if (research) panel()?.fail(msg);
         research = waveTurn = false;
         endTalk();
         reportSaid(e.speech);
         for (const j of [current, ...jobs]) if (j && j.result === undefined) settle(j.id, true);
-        if (capR()) N().fail(e.message);
+        if (capR()) N().fail(msg);
         else if (notchOn()) N().close();
-        else a.say(e.message, { mood: 'concerned' });
+        else a.say(msg, { mood: 'concerned' });
         break;
+      }
     }
   }
 
@@ -461,7 +477,7 @@
         Jarvis.sfx?.play('listen');
         return;
       }
-      listen = a.listen({ placeholder: m.mode === 'handsfree' ? 'Listening… tap again to send' : 'Listening…' });
+      listen = a.listen({ placeholder: m.mode === 'handsfree' ? t('ov.listeningHandsfree', 'Listening… tap again to send') : t('ov.listeningEllipsis', 'Listening…') });
     } else if (m.type === 'partial') { listen?.set(m.text); if (notchOn()) N().heard(m.text); }
     else if (m.type === 'level') { listen?.level(m.v); if (notchOn()) N().level(m.v); }
     else if (m.type === 'state' && m.state === 'processing') listen?.processing();
@@ -488,15 +504,20 @@
   // open (in Classic, starting to talk closes it as a no). Her words come through the agent stream, as in Classic.
   // The bubble opens when the call does and again when they speak; between turns her reply stays up.
   // liveOn: a call is open or being made (Esc hangs it up, so Esc is held meanwhile).
-  let liveHint = 'Live · Listening…', liveFresh = false, liveOn = false; // fresh: the bubble still says Connecting
+  let liveHint = t('ov.liveListening', 'Live · Listening…'), liveFresh = false, liveOn = false; // fresh: the bubble still says Connecting
   function onLive(m) {
     const a = getAgent();
     if (m.state) liveOn = m.state !== 'closed';
     if (m.turn) { liveFresh = false; if (!notchOn()) { listen?.close(); listen = null; } return; }
     if (m.state === 'closed') { liveFresh = false; listen?.close(); listen = null; if (notchOn() && !responding) N().close(); return; }
-    if (m.hint) liveHint = m.hint;
-    const open = () => { if (!listen && !ask) { endTalk(); listen = a.listen({ placeholder: liveHint }); } };
-    if (m.heard != null) { liveFresh = false; if (notchOn()) N().heard(m.heard); else { open(); listen?.set(m.heard); } return; }
+    if (m.hint) liveHint = tr(m.hint);
+    const open = () => { if (!listen && !ask && !responding && !speech) { endTalk(); listen = a.listen({ placeholder: liveHint }); } };
+    if (m.heard != null) {
+      liveFresh = false;
+      if (notchOn()) { if (!responding) N().heard(m.heard); }
+      else if (!responding && !speech) { open(); listen?.set(m.heard); }
+      return;
+    }
     if (m.state === 'connecting' || (m.state === 'listening' && liveFresh)) {
       liveFresh = m.state === 'connecting';
       if (notchOn()) { N().listen(); return; }
@@ -529,13 +550,22 @@
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
+    if (m.kind === 'lang') {
+      if (I18N()) I18N().setLang(m.lang);
+      field.setAttribute('aria-label', fieldLabel());
+      liveHint = t('ov.liveListening', 'Live · Listening…');
+      Jarvis.agentHome?.retranslate?.();
+      Jarvis.panel?.retranslate?.();
+      return;
+    }
     if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
+      currentLook = m.look || 'jarvis';
       for (const t of Jarvis.tiles ?? []) t.creature.setLook?.(m.look);
-      field.setAttribute('aria-label', `Message for ${NAMES[m.look] ?? NAMES.jarvis}`);
-      if (Jarvis.notch) { Jarvis.notch.name = NAMES[m.look] ?? NAMES.jarvis; Jarvis.notch.look = m.look; }
+      field.setAttribute('aria-label', fieldLabel());
+      if (Jarvis.notch) { Jarvis.notch.name = NAMES[currentLook] ?? NAMES.jarvis; Jarvis.notch.look = m.look; }
       return;
     }
     if (!getAgent()) return;
@@ -571,7 +601,7 @@
       }
       return;
     }
-    if (m.kind === 'say') { if (!ask || ask.bar) { if (capR()) N().say(m.text); else getAgent().say(m.text, { mood: m.mood ?? null }); } } // the field leaves the bubble free
+    if (m.kind === 'say') { if (!ask || ask.bar) { const sayText = tr(m.text); if (capR()) N().say(sayText); else getAgent().say(sayText, { mood: m.mood ?? null }); } } // the field leaves the bubble free
     else if (m.kind === 'ask') openAsk(m);
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
@@ -589,7 +619,9 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  // Do not hijack global Esc across other Mac apps just because a Live call is open in the background:
+  // Esc is only held when Jarvis actually has visible UI (bubble, card, prompt, drawing, or active reply).
+  const up = () => !!(getAgent()?.visible || Jarvis.notch?.active || ask || listen?.open || responding || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();

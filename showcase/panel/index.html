@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <title>Jarvis</title>
@@ -19,7 +19,7 @@
       <!-- Updates, on every page: Check for updates, then Update to x (it installs and restarts), then Done. -->
       <button class="px btn ghost mini" type="button" id="head-update" hidden></button>
       <!-- Quit, at the end of the row: the first press turns it into Confirm for a few seconds. -->
-      <button class="link danger arm head-quit" type="button" id="head-quit" aria-pressed="false" aria-label="Quit Jarvis"><span class="no" aria-hidden="true">Quit</span><span class="yes" aria-hidden="true">Confirm</span></button>
+      <button class="link danger arm head-quit" type="button" id="head-quit" aria-pressed="false" data-i18n-aria="panel.quitAria" aria-label="Quit Jarvis"><span class="no" aria-hidden="true" data-i18n="panel.quit">Quit</span><span class="yes" aria-hidden="true" data-i18n="panel.confirm">Confirm</span></button>
     </div>
     <p class="by" id="by"></p>
     <!-- What it's doing and the model, for screen readers; on screen the LED shows it. -->
@@ -30,20 +30,25 @@
 
 <div class="split">
   <!-- One page per concern: what's going on, what it remembers, then a page for each group of settings. -->
-  <nav class="side" aria-label="Panel">
+  <nav class="side" data-i18n-aria="panel.navAria" aria-label="Panel">
     <ul class="nav">
-      <li><button class="px navi" type="button" id="nav-home" data-page="home" aria-controls="pane-home" aria-current="page">Home<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-memory" data-page="memory" aria-controls="pane-memory">Memory<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-abilities" data-page="abilities" aria-controls="pane-abilities">Abilities<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-model" data-page="model" aria-controls="pane-model">Model<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-appearance" data-page="appearance" aria-controls="pane-appearance">Appearance<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-speaking" data-page="speaking" aria-controls="pane-speaking">Speaking<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-listening" data-page="listening" aria-controls="pane-listening">Listening<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-shortcuts" data-page="shortcuts" aria-controls="pane-shortcuts">Shortcuts<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-general" data-page="general" aria-controls="pane-general">General<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-secondbrain" data-page="secondbrain" aria-controls="pane-secondbrain">Second brain<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-whatsnew" data-page="whatsnew" aria-controls="pane-whatsnew">What's new<span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-home" data-page="home" aria-controls="pane-home" aria-current="page"><span data-i18n="nav.home">Home</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-memory" data-page="memory" aria-controls="pane-memory"><span data-i18n="nav.memory">Memory</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-abilities" data-page="abilities" aria-controls="pane-abilities"><span data-i18n="nav.abilities">Abilities</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-model" data-page="model" aria-controls="pane-model"><span data-i18n="nav.model">Model</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-appearance" data-page="appearance" aria-controls="pane-appearance"><span data-i18n="nav.appearance">Appearance</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-speaking" data-page="speaking" aria-controls="pane-speaking"><span data-i18n="nav.speaking">Speaking</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-listening" data-page="listening" aria-controls="pane-listening"><span data-i18n="nav.listening">Listening</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-shortcuts" data-page="shortcuts" aria-controls="pane-shortcuts"><span data-i18n="nav.shortcuts">Shortcuts</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-general" data-page="general" aria-controls="pane-general"><span data-i18n="nav.general">General</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-permissions" data-page="permissions" aria-controls="pane-permissions"><span data-i18n="nav.permissions">Permissions</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-secondbrain" data-page="secondbrain" aria-controls="pane-secondbrain"><span data-i18n="nav.secondbrain">Second brain</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-whatsnew" data-page="whatsnew" aria-controls="pane-whatsnew"><span data-i18n="nav.whatsnew">What's new</span><span class="dot" aria-hidden="true"></span></button></li>
     </ul>
+    <div class="side-lang" id="side-lang" role="radiogroup" data-i18n-aria="lang.aria" aria-label="Interface language">
+      <button class="px lang-pill" type="button" role="radio" data-lang="pt-BR" data-k="uilang:pt-BR" aria-checked="true" tabindex="0">PT-BR</button>
+      <button class="px lang-pill" type="button" role="radio" data-lang="en" data-k="uilang:en" aria-checked="false" tabindex="-1">EN</button>
+    </div>
   </nav>
   <main class="body">
     <section class="pane" id="pane-home" aria-labelledby="nav-home"></section>
@@ -55,6 +60,7 @@
     <section class="pane" id="pane-listening" aria-labelledby="nav-listening" hidden></section>
     <section class="pane" id="pane-shortcuts" aria-labelledby="nav-shortcuts" hidden></section>
     <section class="pane" id="pane-general" aria-labelledby="nav-general" hidden></section>
+    <section class="pane" id="pane-permissions" aria-labelledby="nav-permissions" hidden></section>
     <section class="pane" id="pane-secondbrain" aria-labelledby="nav-secondbrain" hidden></section>
     <section class="pane" id="pane-whatsnew" aria-labelledby="nav-whatsnew" hidden></section>
   </main>
@@ -64,6 +70,7 @@
 <div class="px tip" id="tip" aria-hidden="true" hidden></div>
 
 </div>
+<script src="../jarvis/i18n.js"></script>
 <script src="../jarvis/core.js"></script>
 <script src="../jarvis/jarvis.js"></script>
 <script src="../jarvis/people.js"></script>

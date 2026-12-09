@@ -18,6 +18,10 @@
 (() => {
   const R = window.Jarvis;
   if (typeof document === 'undefined' || !R) return;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
   // ---------- look ----------
@@ -790,26 +794,26 @@
     },
     get active() { return st.open; },
     listen() {
-      fresh(); setMode('listen', 'Listening'); render(); show();
+      fresh(); setMode('listen', t('ov.listening', 'Listening')); render(); show();
     },
     level(v) { st.mic = clamp(+v || 0, 0, 1); },
     heard(text) { st.heard = String(text ?? ''); if (!st.text) render(); },
     // Where replies show: 'capsule' (default) or 'cursor' (the sidekick's bubble; the capsule shows the state only).
     replies: 'capsule',
     // Replies at the cursor: the capsule shows it's answering, the words are elsewhere.
-    replying() { st.tokAt = performance.now(); st.lingerAt = 0; if (st.mode !== 'talk') setMode('reply', 'Answering'); show(); },
+    replying() { st.tokAt = performance.now(); st.lingerAt = 0; if (st.mode !== 'talk') setMode('reply', t('ov.answering', 'Answering')); show(); },
     // The answer is being drawn on screen: the capsule folds its text away (one place for the answer) and says so.
     // A click on the pill still opens the text.
-    yieldTo(words) { st.folded = true; st.lingerAt = 0; setMode('tool', words || 'Showing you'); show(); refit(); },
+    yieldTo(words) { st.folded = true; st.lingerAt = 0; setMode('tool', words ? tr(words) : t('ov.showingYou', 'Showing you')); show(); refit(); },
     // A new request: clears the last reply, then thinks.
     begin() { fresh(); this.think(); },
     think(text) {
       if (closing() || st.lingerAt) fresh();
       st.lingerAt = 0;
-      if (st.mode !== 'tool' || text == null) setMode('think', 'Thinking');
+      if (st.mode !== 'tool' || text == null) setMode('think', t('ov.thinking', 'Thinking'));
       show();
     },
-    tool(words) { if (closing() || st.lingerAt) fresh(); st.lingerAt = 0; setMode('tool', words || 'Working'); show(); },
+    tool(words) { if (closing() || st.lingerAt) fresh(); st.lingerAt = 0; setMode('tool', words ? tr(words) : t('ov.working', 'Working')); show(); },
     text(chunk) {
       if (closing()) fresh();
       st.lingerAt = 0;
@@ -830,8 +834,8 @@
     fail(message) {
       if (st.mode === 'listen' && st.open) return;
       if (closing()) fresh();
-      st.text = String(message ?? 'Something went wrong.'); st.speech = null;
-      setMode('error', 'Couldn’t finish'); render(); show(); linger(); announce(st.text);
+      st.text = message != null ? tr(String(message)) : tr('Something went wrong.'); st.speech = null;
+      setMode('error', t('ov.couldntFinish', 'Couldn’t finish')); render(); show(); linger(); announce(st.text);
     },
     // A line on its own (a reminder, a greeting): out, said, back in.
     say(text) { if (R.notch._busy?.() && st.text) return; st.text = ''; this.text(text); this.done(); },
@@ -843,18 +847,18 @@
       const me = { onChoose };
       st.prompt = me; st.lingerAt = 0; st.folded = false;
       st.reply = st.text; // the reply so far comes back once it's answered
-      st.text = String(question ?? '');
-      setMode('ask', 'Needs your OK');
+      st.text = tr(String(question ?? ''));
+      setMode('ask', t('ov.needsOk', 'Needs your OK'));
       announce(st.text);
       choicesEl.textContent = '';
       choices.forEach((c, i) => {
         const b = document.createElement('button');
-        b.type = 'button'; b.textContent = c;
+        b.type = 'button'; b.textContent = tr(c);
         b.addEventListener('click', (e) => { e.stopPropagation(); onChoose(i); });
         choicesEl.appendChild(b);
       });
       const keys = document.createElement('span');
-      keys.className = 'nc-keys'; keys.textContent = 'Y or N';
+      keys.className = 'nc-keys'; keys.textContent = t('ov.yOrN', 'Y or N');
       choicesEl.appendChild(keys);
       choicesEl.hidden = false;
       render(); show();

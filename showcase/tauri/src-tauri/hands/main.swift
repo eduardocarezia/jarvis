@@ -199,6 +199,182 @@ func axWindow(_ app: AXUIElement, _ w: Win?) -> AXUIElement? {
     return all.first
 }
 
+/// Converts a Cocoa `NSScreen.visibleFrame` (origin bottom-left of primary screen) into Quartz/Accessibility
+/// coordinates (origin top-left of primary screen, Y increasing downward). Works for primary and external displays.
+func cocoaVisibleToAX(_ visible: CGRect, primaryHeight: CGFloat) -> CGRect {
+    CGRect(
+        x: visible.origin.x.rounded(),
+        y: (primaryHeight - (visible.origin.y + visible.size.height)).rounded(),
+        width: visible.size.width.rounded(),
+        height: visible.size.height.rounded()
+    )
+}
+
+/// Returns the usable screen area (in AX coordinates, excluding menu bar and Dock) for a window frame or screen index.
+func axVisibleArea(for winFrame: CGRect?, screenIndex: Int? = nil) -> CGRect {
+    let screens = NSScreen.screens
+    guard let primary = screens.first else {
+        let d = CGDisplayBounds(CGMainDisplayID())
+        return CGRect(x: d.minX, y: d.minY + 28, width: d.width, height: max(200, d.height - 28))
+    }
+    let primaryH = primary.frame.height
+    let areas = screens.map { cocoaVisibleToAX($0.visibleFrame, primaryHeight: primaryH) }
+    if let idx = screenIndex, idx >= 0, idx < areas.count {
+        return areas[idx]
+    }
+    if let wf = winFrame {
+        let center = CGPoint(x: wf.midX, y: wf.midY)
+        if let hit = areas.first(where: { $0.contains(center) }) { return hit }
+        if let best = areas.max(by: { $0.intersection(wf).width * $0.intersection(wf).height < $1.intersection(wf).width * $1.intersection(wf).height }),
+           !best.intersection(wf).isEmpty {
+            return best
+        }
+    }
+    return areas[0]
+}
+
+/// Resolves a coordinate or dimension value that may be either a screen fraction (`0 < v <= 1` for sizes,
+/// `0 <= v <= 1` for positions when `fractional`) or absolute points.
+func resolveMetric(_ value: Double, span: CGFloat, origin: CGFloat = 0, isSize: Bool, fractional: Bool) -> CGFloat {
+    if isSize {
+        return (value > 0 && value <= 1.0) ? (CGFloat(value) * span).rounded() : CGFloat(value).rounded()
+    }
+    if fractional && value >= 0 && value <= 1.0 {
+        return (origin + CGFloat(value) * span).rounded()
+    }
+    return CGFloat(value).rounded()
+}
+
+/// Computes the target AX window rectangle for window management actions (`left`, `right`, `top`, `bottom`,
+/// quarters, thirds, `maximize`, `center`, `resize`, `move`, `bounds`). Clamps to the visible screen area.
+func computeWindowRect(
+    action rawAction: String,
+    in area: CGRect,
+    current: CGRect? = nil,
+    x: Double? = nil,
+    y: Double? = nil,
+    width: Double? = nil,
+    height: Double? = nil
+) -> CGRect? {
+    let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        .replacingOccurrences(of: "-", with: "_")
+        .replacingOccurrences(of: " ", with: "_")
+    let cur = current ?? CGRect(
+        x: (area.minX + area.width * 0.14).rounded(),
+        y: (area.minY + area.height * 0.1).rounded(),
+        width: (area.width * 0.72).rounded(),
+        height: (area.height * 0.8).rounded()
+    )
+    let minW: CGFloat = min(240, area.width)
+    let minH: CGFloat = min(160, area.height)
+    let clampRect = { (r: CGRect) -> CGRect in
+        let w = min(max(r.width.rounded(), minW), area.width)
+        let h = min(max(r.height.rounded(), minH), area.height)
+        let rx = min(max(r.minX.rounded(), area.minX), area.maxX - w)
+        let ry = min(max(r.minY.rounded(), area.minY), area.maxY - h)
+        return CGRect(x: rx, y: ry, width: w, height: h)
+    }
+
+    let halfW = (area.width / 2).rounded()
+    let halfH = (area.height / 2).rounded()
+    let thirdW = (area.width / 3).rounded()
+    let twoThirdW = (area.width * 2 / 3).rounded()
+
+    switch action {
+    case "left", "left_half", "tile_left":
+        return CGRect(x: area.minX, y: area.minY, width: halfW, height: area.height)
+    case "right", "right_half", "tile_right":
+        return CGRect(x: area.minX + halfW, y: area.minY, width: area.width - halfW, height: area.height)
+    case "top", "top_half", "tile_top":
+        return CGRect(x: area.minX, y: area.minY, width: area.width, height: halfH)
+    case "bottom", "bottom_half", "tile_bottom":
+        return CGRect(x: area.minX, y: area.minY + halfH, width: area.width, height: area.height - halfH)
+    case "top_left", "upper_left":
+        return CGRect(x: area.minX, y: area.minY, width: halfW, height: halfH)
+    case "top_right", "upper_right":
+        return CGRect(x: area.minX + halfW, y: area.minY, width: area.width - halfW, height: halfH)
+    case "bottom_left", "lower_left":
+        return CGRect(x: area.minX, y: area.minY + halfH, width: halfW, height: area.height - halfH)
+    case "bottom_right", "lower_right":
+        return CGRect(x: area.minX + halfW, y: area.minY + halfH, width: area.width - halfW, height: area.height - halfH)
+    case "left_third":
+        return CGRect(x: area.minX, y: area.minY, width: thirdW, height: area.height)
+    case "center_third", "middle_third":
+        return CGRect(x: area.minX + thirdW, y: area.minY, width: thirdW, height: area.height)
+    case "right_third":
+        return CGRect(x: area.minX + 2 * thirdW, y: area.minY, width: area.width - 2 * thirdW, height: area.height)
+    case "left_two_thirds":
+        return CGRect(x: area.minX, y: area.minY, width: twoThirdW, height: area.height)
+    case "right_two_thirds":
+        return CGRect(x: area.minX + (area.width - twoThirdW), y: area.minY, width: twoThirdW, height: area.height)
+    case "maximize", "fill", "full":
+        return area
+    case "center":
+        let defaultW = cur.width >= area.width - 20 ? (area.width * 0.72).rounded() : cur.width
+        let defaultH = cur.height >= area.height - 20 ? (area.height * 0.8).rounded() : cur.height
+        let w = width.map { resolveMetric($0, span: area.width, isSize: true, fractional: true) } ?? defaultW
+        let h = height.map { resolveMetric($0, span: area.height, isSize: true, fractional: true) } ?? defaultH
+        let cx = area.minX + ((area.width - w) / 2).rounded()
+        let cy = area.minY + ((area.height - h) / 2).rounded()
+        return clampRect(CGRect(x: cx, y: cy, width: w, height: h))
+    case "resize":
+        guard width != nil || height != nil else { return nil }
+        let w = width.map { resolveMetric($0, span: area.width, isSize: true, fractional: true) } ?? cur.width
+        let h = height.map { resolveMetric($0, span: area.height, isSize: true, fractional: true) } ?? cur.height
+        return clampRect(CGRect(x: cur.minX, y: cur.minY, width: w, height: h))
+    case "move":
+        guard x != nil || y != nil else { return nil }
+        let isFrac = (x.map { $0 >= 0 && $0 <= 1.0 } ?? true) && (y.map { $0 >= 0 && $0 <= 1.0 } ?? true) && ((x ?? 0) != 0 || (y ?? 0) != 0)
+        let nx = x.map { resolveMetric($0, span: area.width, origin: area.minX, isSize: false, fractional: isFrac) } ?? cur.minX
+        let ny = y.map { resolveMetric($0, span: area.height, origin: area.minY, isSize: false, fractional: isFrac) } ?? cur.minY
+        return clampRect(CGRect(x: nx, y: ny, width: cur.width, height: cur.height))
+    case "bounds", "set_bounds":
+        let isFrac = [width, height].compactMap { $0 }.contains { $0 > 0 && $0 <= 1.0 }
+        let w = width.map { resolveMetric($0, span: area.width, isSize: true, fractional: true) } ?? cur.width
+        let h = height.map { resolveMetric($0, span: area.height, isSize: true, fractional: true) } ?? cur.height
+        let nx = x.map { resolveMetric($0, span: area.width, origin: area.minX, isSize: false, fractional: isFrac) } ?? cur.minX
+        let ny = y.map { resolveMetric($0, span: area.height, origin: area.minY, isSize: false, fractional: isFrac) } ?? cur.minY
+        return clampRect(CGRect(x: nx, y: ny, width: w, height: h))
+    default:
+        return nil
+    }
+}
+
+/// Applies position + size to an AX window using a two-pass sequence (size -> position -> size -> position) so apps
+/// like Electron/Chromium/Safari don't clamp the size against the old screen edge or bounce back.
+func applyAXWindowBounds(_ axw: AXUIElement, to rect: CGRect) -> CGRect? {
+    if (attr(axw, kAXMinimizedAttribute) as? Bool) == true {
+        AXUIElementSetAttributeValue(axw, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        Thread.sleep(forTimeInterval: 0.12)
+    }
+    if (attr(axw, "AXFullScreen") as? Bool) == true {
+        AXUIElementSetAttributeValue(axw, "AXFullScreen" as CFString, kCFBooleanFalse)
+        Thread.sleep(forTimeInterval: 0.45)
+    }
+    func setPos(_ pt: CGPoint) {
+        var p = pt
+        if let v = AXValueCreate(.cgPoint, &p) {
+            AXUIElementSetAttributeValue(axw, kAXPositionAttribute as CFString, v)
+        }
+    }
+    func setSize(_ sz: CGSize) {
+        var s = sz
+        if let v = AXValueCreate(.cgSize, &s) {
+            AXUIElementSetAttributeValue(axw, kAXSizeAttribute as CFString, v)
+        }
+    }
+    setPos(rect.origin)
+    setSize(rect.size)
+    // Second pass guarantees final bounds when moving across screens or shrinking before sliding right/down.
+    if let now = frame(axw),
+       abs(now.minX - rect.minX) > 3 || abs(now.minY - rect.minY) > 3 || abs(now.width - rect.width) > 3 || abs(now.height - rect.height) > 3 {
+        setPos(rect.origin)
+        setSize(rect.size)
+    }
+    Thread.sleep(forTimeInterval: 0.06)
+    return frame(axw)
+}
+
 /// Walks the window's tree and numbers every control. Ids are stable for the same walk, so
 /// `act` re-walks and finds the same element by id (checking its label still matches).
 func frontPid() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
@@ -383,7 +559,7 @@ func pressText(_ e: AXUIElement) -> Bool {
     // reports pressing the inner text as done but never submits the form, so the login silently didn't happen.
     if ["AXStaticText", "AXImage", "AXHeading", "AXGroup"].contains(str(e, kAXRoleAttribute) ?? "") {
         var up = attr(e, kAXParentAttribute).map { $0 as! AXUIElement }
-        for _ in 0..<3 {
+        for _ in 0..<6 {
             guard let c = up else { break }
             if ["AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXTab", "AXCheckBox", "AXRadioButton"].contains(str(c, kAXRoleAttribute) ?? ""),
                AXUIElementPerformAction(c, kAXPressAction as CFString) == .success { return true }
@@ -1324,19 +1500,62 @@ final class GuideBack: NSView {
     override func draw(_ dirtyRect: NSRect) { drawFrame(bounds, frame: Pal.lineHi, fill: Pal.panel) }
 }
 
+/// Localized copy for the floating permission drag-card under System Settings.
+/// Defaults to Brazilian Portuguese (`pt-BR`); `"en"` / `"en-*"` keeps English intact.
+struct GuideStrings {
+    let pillA11y: String
+    let panelA11y: String
+    let heading: String
+    let subtitle: String
+    let doneTitle: String
+    let doneBody: String
+
+    static func isEnglish(_ lang: String) -> Bool {
+        let l = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return l == "en" || l.hasPrefix("en-") || l.hasPrefix("en_")
+    }
+
+    static func forGuide(kind: String, hasPill: Bool, lang: String) -> GuideStrings {
+        if isEnglish(lang) {
+            return GuideStrings(
+                pillA11y: "Jarvis app. Drag into the list above.",
+                panelA11y: "Jarvis permission guide",
+                heading: hasPill ? "Drag me into the list above." : "Add me to the list above.",
+                subtitle: kind == "screen"
+                    ? "Use Screen & System Audio Recording, not the audio-only list."
+                    : hasPill ? "Already there? Just switch me on." : "Press + under the list and pick Jarvis.",
+                doneTitle: "All set!",
+                doneBody: "You can close System Settings."
+            )
+        }
+        return GuideStrings(
+            pillA11y: "App Jarvis. Arraste para a lista acima.",
+            panelA11y: "Guia de permissão do Jarvis",
+            heading: hasPill ? "Arraste-me para a lista acima." : "Adicione-me à lista acima.",
+            subtitle: kind == "screen"
+                ? "Use Gravação do Áudio do Sistema e da Tela (não a lista só de áudio). Se já estiver ligado, remova no botão (−) e adicione de novo."
+                : hasPill
+                    ? "Já está na lista? Ative a chave (ou remova no − e adicione de novo se não destravar)."
+                    : "Clique em + abaixo da lista e escolha o Jarvis.",
+            doneTitle: "Tudo pronto!",
+            doneBody: "Você já pode fechar os Ajustes do Sistema."
+        )
+    }
+}
+
 /// Jarvis' icon and name. Dragging it hands System Settings the app bundle, like dragging it from Finder.
 final class DragPill: NSView, NSDraggingSource {
     let url: URL
     let icon: NSImage
     var hot = false { didSet { needsDisplay = true } }
     var dragging = false { didSet { needsDisplay = true } }
-    init(frame: NSRect, url: URL) {
+    init(frame: NSRect, url: URL, a11yLabel: String) {
         self.url = url
         icon = NSWorkspace.shared.icon(forFile: url.path)
         super.init(frame: frame)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel("Jarvis app. Drag into the list above.")
+        setAccessibilityLabel(a11yLabel)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { nil }
@@ -1378,17 +1597,21 @@ final class Guide: NSObject {
     static let settingsID = "com.apple.systempreferences"
     let kind: String
     let preview: Bool
+    let strings: GuideStrings
     let panel: NSPanel
     let title = NSTextField(labelWithString: ""), body = NSTextField(wrappingLabelWithString: "")
     var pill: DragPill?
     var seen = false, missing = 0, done = false
     var dragging: Bool { pill?.dragging ?? false }
 
-    init(kind: String, app: URL?, preview: Bool) {
+    init(kind: String, app: URL?, preview: Bool, lang: String = "pt-BR") {
         self.kind = kind
         self.preview = preview
         let hasPill = app != nil
-        let size = NSSize(width: hasPill ? 452 : 320, height: 80)
+        let strings = GuideStrings.forGuide(kind: kind, hasPill: hasPill, lang: lang)
+        self.strings = strings
+        let tall = strings.subtitle.count > 75
+        let size = NSSize(width: hasPill ? (tall ? 508 : 452) : (tall ? 372 : 320), height: tall ? 100 : 80)
         panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.isOpaque = false
@@ -1403,7 +1626,8 @@ final class Guide: NSObject {
         panel.contentView = back
         var textX: CGFloat = 16
         if let app {
-            let p = DragPill(frame: NSRect(x: 12, y: 12, width: 132, height: 56), url: app)
+            let pillY = ((size.height - 56) / 2).rounded()
+            let p = DragPill(frame: NSRect(x: 12, y: pillY, width: 132, height: 56), url: app, a11yLabel: strings.pillA11y)
             back.addSubview(p)
             pill = p
             textX = 12 + 132 + 14
@@ -1412,17 +1636,15 @@ final class Guide: NSObject {
         title.textColor = Pal.ink
         body.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         body.textColor = Pal.ink2
-        body.maximumNumberOfLines = 2
+        body.maximumNumberOfLines = tall ? 4 : 2
         let w = size.width - textX - 14
         title.frame = NSRect(x: textX, y: 14, width: w, height: 18)
-        body.frame = NSRect(x: textX, y: 34, width: w, height: 34)
+        body.frame = NSRect(x: textX, y: 34, width: w, height: size.height - 42)
         for t in [title, body] { t.lineBreakMode = .byWordWrapping; back.addSubview(t) }
         // The guide opens Settings directly (no macOS dialog), so Jarvis usually isn't in the list yet.
-        title.stringValue = hasPill ? "Drag me into the list above." : "Add me to the list above."
-        body.stringValue = kind == "screen"
-            ? "Use Screen & System Audio Recording, not the audio-only list."
-            : hasPill ? "Already there? Just switch me on." : "Press + under the list and pick Jarvis."
-        panel.setAccessibilityLabel("Jarvis permission guide")
+        title.stringValue = strings.heading
+        body.stringValue = strings.subtitle
+        panel.setAccessibilityLabel(strings.panelA11y)
     }
 
     /// The biggest System Settings window, in AppKit coordinates (origin bottom-left of the main screen).
@@ -1467,8 +1689,8 @@ final class Guide: NSObject {
         if done { return }
         if kind == "accessibility" && !preview && AXIsProcessTrusted() {
             done = true
-            title.stringValue = "All set!"
-            body.stringValue = "You can close System Settings."
+            title.stringValue = strings.doneTitle
+            body.stringValue = strings.doneBody
             pill?.isHidden = true
             guideEvent(["event": "granted"])
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self.show(false) }
@@ -1496,9 +1718,17 @@ func runGuide(_ rest: [String]) -> Never {
     let pos = rest.filter { $0 != "--preview" }
     let kind = pos.first ?? "accessibility"
     let app = pos.count > 1 && pos[1].hasSuffix(".app") ? URL(fileURLWithPath: pos[1]) : nil
+    let lang: String
+    if pos.count > 2 && !pos[2].isEmpty {
+        lang = pos[2]
+    } else if pos.count == 2 && !pos[1].hasSuffix(".app") && !pos[1].isEmpty {
+        lang = pos[1]
+    } else {
+        lang = "pt-BR"
+    }
     let nsApp = NSApplication.shared
     nsApp.setActivationPolicy(.accessory)
-    let guide = Guide(kind: kind, app: app, preview: preview)
+    let guide = Guide(kind: kind, app: app, preview: preview, lang: lang)
     // Jarvis holds our stdin open; when it closes (stopped, or Jarvis quit), go.
     Thread { while FileHandle.standardInput.availableData.count > 0 {}; exit(0) }.start()
     Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in guide.tick() }
@@ -1639,6 +1869,28 @@ case "--self-test":
     check("the plan's window gone: that app's front window", currentWindow([pw(9, 7), pw(5, 1), pw(4, 1)], pinned: pw(2, 1))?.id == 5)
     check("the plan's window gone and none left: nothing", currentWindow([], pinned: pw(2, 1)) == nil)
     check("another app's windows are never taken", currentWindow([pw(9, 7), pw(8, 7)], pinned: pw(2, 1)) == nil)
+    // Floating permission guide localization (PT-BR default vs EN).
+    let ptScreen = GuideStrings.forGuide(kind: "screen", hasPill: true, lang: "pt-BR")
+    check("PT-BR drag-card heading and screen subtitle", ptScreen.heading == "Arraste-me para a lista acima." && ptScreen.subtitle.contains("Gravação do Áudio do Sistema e da Tela") && ptScreen.pillA11y == "App Jarvis. Arraste para a lista acima." && ptScreen.panelA11y == "Guia de permissão do Jarvis" && ptScreen.doneTitle == "Tudo pronto!" && ptScreen.doneBody == "Você já pode fechar os Ajustes do Sistema.")
+    let ptAxPill = GuideStrings.forGuide(kind: "accessibility", hasPill: true, lang: "")
+    check("PT-BR accessibility with pill defaults on empty lang", ptAxPill.heading == "Arraste-me para a lista acima." && ptAxPill.subtitle.contains("Ative a chave"))
+    let ptAxNoPill = GuideStrings.forGuide(kind: "accessibility", hasPill: false, lang: "pt")
+    check("PT-BR accessibility without pill", ptAxNoPill.heading == "Adicione-me à lista acima." && ptAxNoPill.subtitle == "Clique em + abaixo da lista e escolha o Jarvis.")
+    let enScreen = GuideStrings.forGuide(kind: "screen", hasPill: true, lang: "en-US")
+    check("EN drag-card stays intact", enScreen.heading == "Drag me into the list above." && enScreen.subtitle == "Use Screen & System Audio Recording, not the audio-only list." && enScreen.pillA11y == "Jarvis app. Drag into the list above." && enScreen.panelA11y == "Jarvis permission guide" && enScreen.doneTitle == "All set!" && enScreen.doneBody == "You can close System Settings.")
+    // Native window management geometry (Cocoa->AX conversion, tiling, quarters, thirds, fractions, clamping).
+    let axMain = cocoaVisibleToAX(CGRect(x: 0, y: 70, width: 1512, height: 874), primaryHeight: 982)
+    check("Cocoa visibleFrame converts to top-left AX coords", axMain == CGRect(x: 0, y: 38, width: 1512, height: 874))
+    let axExt = cocoaVisibleToAX(CGRect(x: 1512, y: 0, width: 1920, height: 1055), primaryHeight: 982)
+    check("External monitor Cocoa visibleFrame converts cleanly", axExt == CGRect(x: 1512, y: -73, width: 1920, height: 1055))
+    check("left half tile fills left 50%", computeWindowRect(action: "left", in: axMain) == CGRect(x: 0, y: 38, width: 756, height: 874))
+    check("right half tile fills right 50%", computeWindowRect(action: "right", in: axMain) == CGRect(x: 756, y: 38, width: 756, height: 874))
+    check("top_right quarter tile", computeWindowRect(action: "top_right", in: axMain) == CGRect(x: 756, y: 38, width: 756, height: 437))
+    check("maximize fills visibleFrame", computeWindowRect(action: "maximize", in: axMain) == axMain)
+    check("center shrinks maximized window cleanly", computeWindowRect(action: "center", in: axMain, current: axMain) == CGRect(x: 212, y: 126, width: 1089, height: 699))
+    check("resize accepts screen fractions and clamps", computeWindowRect(action: "resize", in: axMain, current: CGRect(x: 1200, y: 100, width: 400, height: 400), width: 0.5, height: 0.5) == CGRect(x: 756, y: 100, width: 756, height: 437))
+    check("bounds accepts fractional x/y/w/h", computeWindowRect(action: "bounds", in: axMain, x: 0.25, y: 0.0, width: 0.5, height: 1.0) == CGRect(x: 378, y: 38, width: 756, height: 874))
+    check("resize rejects missing width and height", computeWindowRect(action: "resize", in: axMain) == nil)
     exit(bad == 0 ? 0 : 1)
 
 case "trusted":
@@ -1812,6 +2064,148 @@ case "find-text":
     let ordered = (exact + all.filter { m in !exact.contains { ($0["rank"] as? Int) == (m["rank"] as? Int) } }).prefix(8)
     out(["ok": true, "matches": Array(ordered)])
 
+case "window":
+    guard AXIsProcessTrusted() else { fail("Jarvis needs Accessibility permission to move or resize windows.") }
+    guard args.count >= 2, let data = args[1].data(using: .utf8),
+          let plan = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { fail("bad window plan") }
+    let rawAction = (plan["action"] as? String ?? plan["tile"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !rawAction.isEmpty else { fail("window action is required") }
+    let action = rawAction.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_")
+    let numVal = { (k: String) -> Double? in
+        if let d = plan[k] as? Double { return d }
+        if let i = plan[k] as? Int { return Double(i) }
+        return nil
+    }
+    let screenIdx = plan["screen"] as? Int
+    let shouldFocus = (plan["focus"] as? Bool) ?? true
+
+    func resolveSpec(_ spec: String) -> Win? {
+        let s = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || s.lowercased() == "front" { return resolve("front") }
+        if s.hasPrefix("window:") || s.hasPrefix("app:") { return resolve(s) }
+        return resolve("app:\(s)")
+    }
+
+    func findMinimizedApp(_ name: String) -> (pid_t, String, AXUIElement)? {
+        for app in NSWorkspace.shared.runningApplications {
+            guard !isJarvis(app.processIdentifier), let nm = app.localizedName, appMatches(nm, name) else { continue }
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 1.0)
+            if let wins = attr(ax, kAXWindowsAttribute) as? [AXUIElement], let first = wins.first {
+                return (app.processIdentifier, nm, first)
+            }
+        }
+        return nil
+    }
+
+    func mutateWindow(_ w: Win, act: String, areaOverride: CGRect? = nil) -> [String: Any] {
+        if let blocked = handsOff(w.pid) {
+            fail("Blocked for safety: I can point at things in \(blocked), but I never control its windows.")
+        }
+        let app = axApp(w)
+        guard let axw = axWindow(app, w) else {
+            fail("Couldn't access the \(w.app) window via Accessibility.")
+        }
+        let before = frame(axw) ?? CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
+        let beforeArr = [Int(before.minX), Int(before.minY), Int(before.width), Int(before.height)]
+        var afterRect = before
+
+        switch act {
+        case "focus", "raise":
+            if (attr(axw, kAXMinimizedAttribute) as? Bool) == true {
+                AXUIElementSetAttributeValue(axw, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            NSRunningApplication(processIdentifier: w.pid)?.unhide()
+            NSRunningApplication(processIdentifier: w.pid)?.activate(options: [.activateAllWindows])
+            AXUIElementPerformAction(axw, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(axw, kAXMainAttribute as CFString, kCFBooleanTrue)
+            Thread.sleep(forTimeInterval: 0.08)
+            afterRect = frame(axw) ?? before
+        case "minimize":
+            AXUIElementSetAttributeValue(axw, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            Thread.sleep(forTimeInterval: 0.08)
+        case "unminimize", "restore":
+            AXUIElementSetAttributeValue(axw, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            NSRunningApplication(processIdentifier: w.pid)?.unhide()
+            if shouldFocus {
+                NSRunningApplication(processIdentifier: w.pid)?.activate(options: [.activateAllWindows])
+                AXUIElementPerformAction(axw, kAXRaiseAction as CFString)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+            afterRect = frame(axw) ?? before
+        case "fullscreen", "toggle_fullscreen":
+            let curFs = (attr(axw, "AXFullScreen") as? Bool) ?? false
+            let wantFs = (plan["on"] as? Bool) ?? !curFs
+            AXUIElementSetAttributeValue(axw, "AXFullScreen" as CFString, wantFs ? kCFBooleanTrue : kCFBooleanFalse)
+            Thread.sleep(forTimeInterval: 0.25)
+            afterRect = frame(axw) ?? before
+        default:
+            let area = areaOverride ?? axVisibleArea(for: before, screenIndex: screenIdx)
+            guard let targetRect = computeWindowRect(
+                action: act,
+                in: area,
+                current: before,
+                x: numVal("x"),
+                y: numVal("y"),
+                width: numVal("width") ?? numVal("w"),
+                height: numVal("height") ?? numVal("h")
+            ) else {
+                fail("Unsupported window action or missing dimensions: \(rawAction)")
+            }
+            if shouldFocus {
+                NSRunningApplication(processIdentifier: w.pid)?.unhide()
+                NSRunningApplication(processIdentifier: w.pid)?.activate(options: [.activateAllWindows])
+                AXUIElementPerformAction(axw, kAXRaiseAction as CFString)
+                AXUIElementSetAttributeValue(axw, kAXMainAttribute as CFString, kCFBooleanTrue)
+            }
+            afterRect = applyAXWindowBounds(axw, to: targetRect) ?? targetRect
+        }
+
+        let afterArr = [Int(afterRect.minX), Int(afterRect.minY), Int(afterRect.width), Int(afterRect.height)]
+        var info = winInfo(w)
+        info["bounds"] = afterArr
+        return ["window": info, "action": act, "before": beforeArr, "after": afterArr]
+    }
+
+    let primarySpec = (plan["window"] as? Int).map { "window:\($0)" }
+        ?? (plan["target"] as? String)
+        ?? (plan["app"] as? String).map { "app:\($0)" }
+        ?? "front"
+
+    if action == "side_by_side" || action == "split" {
+        guard let leftWin = resolveSpec(primarySpec) else { fail("No matching primary window is open.") }
+        let otherSpec = (plan["otherTarget"] as? String) ?? (plan["otherApp"] as? String) ?? ""
+        let rightWin: Win? = !otherSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? resolveSpec(otherSpec)
+            : windows().first(where: { $0.id != leftWin.id && $0.pid != leftWin.pid && !isJarvis($0.pid) })
+                ?? windows().first(where: { $0.id != leftWin.id && !isJarvis($0.pid) })
+        guard let rw = rightWin else { fail("Couldn't find a second window to place side by side with \(leftWin.app).") }
+        let area = axVisibleArea(for: CGRect(x: leftWin.x, y: leftWin.y, width: leftWin.w, height: leftWin.h), screenIndex: screenIdx)
+        let rRes = mutateWindow(rw, act: "right", areaOverride: area)
+        let lRes = mutateWindow(leftWin, act: "left", areaOverride: area)
+        out(["ok": true, "action": "side_by_side", "left": lRes, "right": rRes, "screenArea": [Int(area.minX), Int(area.minY), Int(area.width), Int(area.height)]])
+    }
+
+    if let w = resolveSpec(primarySpec) {
+        let res = mutateWindow(w, act: action)
+        var payload = res
+        payload["ok"] = true
+        out(payload)
+    } else if (action == "unminimize" || action == "restore" || action == "focus"),
+              let appName = (plan["app"] as? String) ?? (plan["target"] as? String),
+              let (pid, nm, axw) = findMinimizedApp(appName) {
+        if let blocked = handsOff(pid) { fail("Blocked for safety: I never control \(blocked) windows.") }
+        AXUIElementSetAttributeValue(axw, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        NSRunningApplication(processIdentifier: pid)?.unhide()
+        NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+        AXUIElementPerformAction(axw, kAXRaiseAction as CFString)
+        Thread.sleep(forTimeInterval: 0.12)
+        let f = frame(axw) ?? .zero
+        out(["ok": true, "action": action, "window": ["app": nm, "bounds": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]]])
+    } else {
+        fail("No matching window is open\(primarySpec != "front" ? " for \(primarySpec)" : "").")
+    }
+
 case "act":
     guard AXIsProcessTrusted() else { fail("Jarvis needs Accessibility permission to control other apps.") }
     guard args.count >= 2, let data = args[1].data(using: .utf8),
@@ -1823,6 +2217,8 @@ case "act":
     if let name = handsOff(w.pid) {
         fail("Blocked for safety: I can point at things in \(name), but I never type or click in it. Show the user where to click instead.")
     }
+    let wantForeground = (plan["foreground"] as? Bool) == true
+    if wantForeground { fgActive = true }
     // Bring the target app forward so keystrokes land there, not in Jarvis (in background mode it stays behind).
     let app = axApp(w)
     bgWin = w; bgApp = app; bgPid = w.pid
@@ -1833,7 +2229,7 @@ case "act":
     }
     // With several windows of one app, keystrokes go to its main window: make that the one we read.
     if let axw = axWindow(app, w), (attr(axw, kAXMainAttribute) as? Bool) != true {
-        if !BG { AXUIElementPerformAction(axw, kAXRaiseAction as CFString) }
+        if !BG || wantForeground { AXUIElementPerformAction(axw, kAXRaiseAction as CFString) }
         AXUIElementSetAttributeValue(axw, kAXMainAttribute as CFString, kCFBooleanTrue)
         Thread.sleep(forTimeInterval: 0.15)
     }
@@ -1942,6 +2338,13 @@ case "act":
             // Browser tabs are radio buttons too (a tab titled "Sign in"), so a box inside the web page comes first, and
             // one outside it only when the words aren't found in the page.
             let boxes = controls.filter { ["AXCheckBox", "AXRadioButton"].contains(axRole($0.0)) && fold(($0.1["label"] as? String) ?? "") == fold(q) && ($0.1["offscreen"] as? Bool) != true }
+            // Exact-label visible clickable controls (links/buttons/tabs/menu items) in Electron/Chromium/native apps
+            // (e.g. Antigravity sidebar links) should be pressed directly instead of hitting nested static text.
+            let exactInteractive = controls.filter {
+                ["AXLink", "AXButton", "AXTab", "AXMenuItem", "AXMenuButton"].contains(axRole($0.0))
+                && fold(($0.1["label"] as? String) ?? "") == fold(q)
+                && ($0.1["offscreen"] as? Bool) != true
+            }
             // Labels that only start with the words: taken when no whole-label text was found in the page first.
             let loose = controls.filter { ["AXCheckBox", "AXRadioButton"].contains(axRole($0.0)) && boxLabelMatch(($0.1["label"] as? String) ?? "", q) && ($0.1["offscreen"] as? Bool) != true }
             if let box = boxes.first(where: { inWebPage($0.0) }) {
@@ -1957,6 +2360,8 @@ case "act":
                 if let (e, _) = hit, let f = frame(e), !CGRect(x: w.x, y: w.y, width: w.w, height: w.h).contains(CGPoint(x: f.midX, y: f.midY)) {
                     AXUIElementPerformAction(e, "AXScrollToVisible" as CFString); Thread.sleep(forTimeInterval: 0.3)
                 }
+            } else if let ctrl = exactInteractive.first(where: { inWebPage($0.0) }) ?? exactInteractive.first {
+                hit = (ctrl.0, ["text": ctrl.1["label"] ?? q])
             } else {
                 hit = findTextEls(app, w, q).first(where: { clickMatch($0.1) })
                 if let box = boxes.first, hit == nil || !inWebPage(hit!.0) { hit = (box.0, ["text": box.1["label"] ?? q]) }

@@ -7,6 +7,10 @@
 // API: Jarvis.panel.open({ status, near }) .status(text) .append(text) .end() .fail(text) .close() .isOpen .onLink
 (() => {
   const R = window.Jarvis;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
   const css = `
 .rp { --bg: #051214; --panel: #071a1c; --ink: #e8fffa; --ink-2: #b4d8d1; --ink-3: #8ab8b0; --accent: #78ffe2;
   --line-hi: #2f7c74; --line-hot: #4fbfa9; --s: 2px; --ease: cubic-bezier(.2, .8, .2, 1);
@@ -102,7 +106,7 @@
       case 'quote': { const q = mk('blockquote'); for (const b of blk.c) q.append(block(b)); return q; }
       case 'code': { const pre = mk('pre'), c = mk('code'); c.textContent = blk.s; pre.append(c); return pre; }
       case 'hr': return mk('hr');
-      case 'src': { const p = mk('p', 'rp-src'); p.append('Sources: '); spans(p, blk.c); return p; }
+      case 'src': { const p = mk('p', 'rp-src'); p.append(t('ov.sources', 'Sources: ')); spans(p, blk.c); return p; }
       case 'table': {
         const wrapEl = mk('div', 'rp-table'), t = mk('table'), thead = mk('thead'), tb = mk('tbody'), hr = mk('tr');
         for (const c of blk.head) { const th = mk('th'); th.scope = 'col'; th.dir = 'auto'; spans(th, c); hr.append(th); }
@@ -125,19 +129,19 @@
     }
   };
 
-  let el = null, body = null, statusEl = null, text = '', streaming = false, raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
+  let el = null, body = null, statusEl = null, closeBtn = null, statusRaw = '', text = '', streaming = false, raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
   // Older versions kept where it was last dragged and opened every later card there: that spot is forgotten.
   try { localStorage.removeItem('roamies.cardPos'); } catch {} // its name from before the rename
   const build = () => {
     el = document.createElement('section');
     el.className = 'rp';
     el.setAttribute('role', 'region');
-    el.setAttribute('aria-label', 'Answer from the web');
+    el.setAttribute('aria-label', t('ov.answerFromWeb', 'Answer from the web'));
     const inner = document.createElement('div'); inner.className = 'rp-in';
     const head = document.createElement('div'); head.className = 'rp-head';
     const dot = document.createElement('span'); dot.className = 'rp-dot'; dot.setAttribute('aria-hidden', 'true');
     statusEl = document.createElement('span'); statusEl.className = 'rp-status'; statusEl.setAttribute('aria-live', 'polite');
-    const x = document.createElement('button'); x.className = 'rp-x'; x.type = 'button'; x.setAttribute('aria-label', 'Close');
+    const x = (closeBtn = document.createElement('button')); x.className = 'rp-x'; x.type = 'button'; x.setAttribute('aria-label', t('ov.close', 'Close'));
     x.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>';
     x.addEventListener('click', () => api.close());
     body = document.createElement('div'); body.className = 'rp-body';
@@ -223,24 +227,32 @@
       clearTimeout(closeTimer);
       if (!el) build();
       const wasOpen = api.isOpen;
-      text = ''; streaming = true; follow = true;
+      text = ''; streaming = true; follow = true; statusRaw = status;
       el.classList.add('busy');
-      statusEl.textContent = status;
+      statusEl.textContent = tr(status);
       paint();
       // A follow-up reuses the open card where it is.
       if (!wasOpen) place(near);
       requestAnimationFrame(() => el.classList.add('on'));
       return api;
     },
-    status(s) { if (el) statusEl.textContent = s; return api; },
+    status(s) { statusRaw = s; if (el) statusEl.textContent = tr(s); return api; },
     append(s) { if (!el) return api; text += s; schedule(); return api; },
     end(label = 'From the web') {
       if (!el) return api;
-      streaming = false; el.classList.remove('busy'); statusEl.textContent = label;
+      statusRaw = label;
+      streaming = false; el.classList.remove('busy'); statusEl.textContent = tr(label);
       schedule(); armClose();
       return api;
     },
-    fail(msg) { if (!el) return api; text = text || msg; return api.end("Couldn't finish"); },
+    fail(msg) { if (!el) return api; text = text || tr(msg); return api.end("Couldn't finish"); },
+    retranslate() {
+      if (!el) return;
+      el.setAttribute('aria-label', t('ov.answerFromWeb', 'Answer from the web'));
+      if (closeBtn) closeBtn.setAttribute('aria-label', t('ov.close', 'Close'));
+      if (statusEl && statusRaw) statusEl.textContent = tr(statusRaw);
+      if (api.isOpen) paint();
+    },
     close() {
       clearTimeout(closeTimer);
       if (!el || !el.classList.contains('on')) return;
@@ -249,6 +261,7 @@
     },
   };
   R.panel = api;
+  I18N()?.onChange?.(() => api.retranslate());
   R.panelHit = (x, y) => {
     if (drag) return true;
     if (!api.isOpen) return false;

@@ -6,6 +6,10 @@
 // API: Jarvis.agentHome.event(e, { from }) .hatch([x, y]) .hatchOff() .send (set by host.js)
 (() => {
   const R = window.Jarvis;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
   const INSET = 12;
   // Its top-left for its size [w, h] inside the safe area { top, right, bottom, left } of a [w, h] viewport.
   R.agentHomePlace = (size, safe, view) => {
@@ -15,8 +19,8 @@
   // The made panel's open button: where it worked (a folder, a file, a page), else its files; null for neither.
   R.agentOpenLabel = (result) => {
     const kind = result?.place?.kind;
-    if (kind) return { folder: 'Open folder', file: 'Open file', url: 'Open page' }[kind] ?? null;
-    return result?.files?.length ? 'Open folder' : null;
+    if (kind) return { folder: t('ov.openFolder', 'Open folder'), file: t('ov.openFile', 'Open file'), url: t('ov.openPage', 'Open page') }[kind] ?? null;
+    return result?.files?.length ? t('ov.openFolder', 'Open folder') : null;
   };
   if (typeof document === 'undefined') return;
 
@@ -147,7 +151,7 @@
   // ---------- the DOM ----------
   const col = mk('div', 'ah-col');
   const home = mk('section', 'ah gone');
-  home.setAttribute('role', 'region'); home.setAttribute('aria-label', 'Agents');
+  home.setAttribute('role', 'region'); home.setAttribute('aria-label', t('ov.agents', 'Agents'));
   const homeIn = mk('div', 'ah-in'), head = mk('div', 'ah-head'), dot = mk('span', 'ah-dot'), count = mk('span', 'ah-count');
   dot.setAttribute('aria-hidden', 'true');
   // The region is named "Agents"; the header itself is just the counts, on one line.
@@ -190,16 +194,16 @@
   const refit = () => { for (const s of shelves) fitNames(s.el); };
   document.fonts?.load('400 11px "Martian Mono"').then(refit, () => {});
   document.fonts?.addEventListener?.('loadingdone', refit);
-  const statusOf = (a) => (a.state === 'waiting' ? 'Waiting for your yes' : a.state === 'failed' ? `Couldn't finish: ${a.reason ?? 'something went wrong'}` : a.step || 'Starting');
+  const statusOf = (a) => (a.state === 'waiting' ? t('ov.waitingYes', 'Waiting for your yes') : a.state === 'failed' ? tr(`Couldn't finish: ${a.reason ?? 'something went wrong'}`) : a.step ? tr(a.step) : t('ov.starting', 'Starting'));
   function makeRow(a) {
     const el = mk('li', 'ah-row shut'), inner = mk('div', 'ah-row-in'), line = mk('div', 'ah-line');
     const mini = mk('canvas', 'ah-mini'); mini.setAttribute('aria-hidden', 'true');
     const text = mk('div', 'ah-text'), title = mk('span', 'ah-title'), status = mk('span', 'ah-status');
     const x = mk('button', 'ah-x'); x.type = 'button';
-    x.innerHTML = `<span class="no" aria-hidden="true">${X_SVG}</span><span class="yes" aria-hidden="true">Confirm</span>`;
+    x.innerHTML = `<span class="no" aria-hidden="true">${X_SVG}</span><span class="yes" aria-hidden="true">${t('panel.confirm', 'Confirm')}</span>`;
     x.setAttribute('aria-pressed', 'false');
     const ask = mk('div', 'ah-ask'), q = mk('p', 'ah-q'), btns = mk('div', 'ah-btns');
-    const yes = mk('button', 'ah-chip yes', 'Allow'), no = mk('button', 'ah-chip', "Don't allow");
+    const yes = mk('button', 'ah-chip yes', t('ov.allow', 'Allow')), no = mk('button', 'ah-chip', t('ov.dontAllow', "Don't allow"));
     yes.type = no.type = 'button';
     const askIn = mk('div', 'ah-ask-in'), askPad = mk('div', 'ah-ask-pad');
     btns.append(yes, no); askPad.append(q, btns); askIn.append(askPad); ask.append(askIn);
@@ -210,7 +214,7 @@
       if (row.agent.state === 'failed') { send({ type: 'agent_dismiss', id: row.id }); removeRow(row, 'stop'); return; }
       if (armed !== row) { arm(row); return; }
       disarm();
-      x.disabled = true; row.status.textContent = 'Stopping…';
+      x.disabled = true; row.stopping = true; row.status.textContent = t('ov.stopping', 'Stopping…');
       send({ type: 'agent_stop', id: row.id });
     });
     const answer = (allow) => {
@@ -233,11 +237,12 @@
     row.title.textContent = a.title;
     row.title.title = a.title;
     if (!row.x.disabled || a.state === 'failed') row.status.textContent = statusOf(a);
+    else if (row.stopping) row.status.textContent = t('ov.stopping', 'Stopping…');
     row.status.title = row.status.textContent;
     const failed = a.state === 'failed';
     if (failed && armed === row) disarm();
-    row.x.setAttribute('aria-label', armed === row ? `Confirm: stop ${a.title}` : `${failed ? 'Dismiss' : 'Stop'} ${a.title}`);
-    if (failed) row.x.disabled = false;
+    row.x.setAttribute('aria-label', armed === row ? tr(`Confirm: stop ${a.title}`) : tr(`${failed ? 'Dismiss' : 'Stop'} ${a.title}`));
+    if (failed) { row.x.disabled = false; row.stopping = false; }
     const waiting = a.state === 'waiting' && !!a.ask;
     if (waiting) { row.q.textContent = a.ask.question; row.yes.disabled = row.no.disabled = false; }
     row.ask.classList.toggle('open', waiting);
@@ -251,7 +256,7 @@
     disarm();
     armed = row;
     row.x.setAttribute('aria-pressed', 'true');
-    row.x.setAttribute('aria-label', `Confirm: stop ${row.agent.title}`);
+    row.x.setAttribute('aria-label', tr(`Confirm: stop ${row.agent.title}`));
     row.armTimer = setTimeout(() => { if (armed === row) disarm(); }, 4000);
   }
   function disarm() {
@@ -259,15 +264,15 @@
     if (!row) return;
     armed = null; clearTimeout(row.armTimer);
     row.x.setAttribute('aria-pressed', 'false');
-    row.x.setAttribute('aria-label', `${row.agent.state === 'failed' ? 'Dismiss' : 'Stop'} ${row.agent.title}`);
+    row.x.setAttribute('aria-label', tr(`${row.agent.state === 'failed' ? 'Dismiss' : 'Stop'} ${row.agent.title}`));
   }
   document.addEventListener('pointerdown', (e) => { if (armed && !e.target.closest?.('.ah-x[aria-pressed="true"]')) disarm(); }, true);
   function countLine() {
     const all = [...rows.values()].filter((r) => !r.leaving).map((r) => r.agent.state);
     const w = all.filter((s) => s === 'working').length, q = all.filter((s) => s === 'waiting').length, f = all.filter((s) => s === 'failed').length;
     const left = [...rows.values()].filter((r) => r.leaving), d = left.filter((r) => r.pose === 'done').length, x = left.length - d;
-    count.textContent = [w && `${w} working`, q && `${q} waiting`, f && `${f} failed`].filter(Boolean).join(' · ')
-      || [d && `${d} done`, x && `${x} stopped`].filter(Boolean).join(' · ');
+    count.textContent = [w && tr(`${w} working`), q && tr(`${q} waiting`), f && tr(`${f} failed`)].filter(Boolean).join(' · ')
+      || [d && tr(`${d} done`), x && tr(`${x} stopped`)].filter(Boolean).join(' · ');
   }
   function removeRow(row, pose) {
     if (row.leaving) return;
@@ -320,50 +325,53 @@
   function addShelf(a) {
     for (const s of shelves.filter((s) => s.id === a.id)) closeShelf(s, false);
     const el = mk('section', 'ahs'), inner = mk('div', 'ahs-in');
-    el.setAttribute('role', 'region'); el.setAttribute('aria-label', `What the agent did: ${a.title}`);
+    el.setAttribute('role', 'region'); el.setAttribute('aria-label', tr(`What the agent did: ${a.title}`));
     const headEl = mk('div', 'ahs-head'), mini = mk('canvas', 'ahs-mini'), title = mk('span', 'ahs-title', a.title), x = mk('button', 'ahs-x');
     // Its title, then what it did in one line (the whole of it on hover), never a growing block.
     mini.setAttribute('aria-hidden', 'true'); title.title = a.title;
-    x.type = 'button'; x.innerHTML = X_SVG; x.setAttribute('aria-label', `Close ${a.title}`);
+    x.type = 'button'; x.innerHTML = X_SVG; x.setAttribute('aria-label', tr(`Close ${a.title}`));
     headEl.append(mini, title, x);
     inner.append(headEl);
+    let needEl = null, moreBtn = null, moreLabel = null, moreCount = 0, openBtn = null;
     if (a.result?.outcome) { const o = mk('p', 'ahs-out', a.result.outcome); o.title = a.result.outcome; inner.append(o); }
-    if (a.result?.needs_you) { const n = mk('p', 'ahs-need', `Needs you: ${a.result.needs_you}`); n.title = n.textContent; inner.append(n); }
+    if (a.result?.needs_you) { needEl = mk('p', 'ahs-need', t('ov.needsYou', 'Needs you: {what}', { what: a.result.needs_you })); needEl.title = needEl.textContent; inner.append(needEl); }
     const files = a.result?.files ?? [], shown = files.length > 6 ? files.slice(0, 5) : files;
-    const tiles = [];
+    const tiles = [], fileTiles = [];
     if (files.length) {
       const grid = mk('div', 'ahs-grid');
       for (const f of shown) {
         const b = mk('button', 'ahs-tile'); b.type = 'button';
-        b.setAttribute('aria-label', `Open ${f.name}`); if (f.what) b.title = f.what;
+        b.setAttribute('aria-label', tr(`Open ${f.name}`)); if (f.what) b.title = f.what;
         b.innerHTML = R.minis?.icon(R.minis.fileKind(f.name, f.dir)) ?? '';
         const n = mk('span', 'ahs-name', f.name); n.dataset.name = f.name;
         b.append(n);
         b.addEventListener('click', () => send({ type: 'agent_open', id: a.id, path: f.rel }));
-        grid.append(b); tiles.push(b);
+        grid.append(b); tiles.push(b); fileTiles.push([b, f.name]);
       }
       if (files.length > shown.length) {
-        const b = mk('button', 'ahs-tile'); b.type = 'button';
-        const more = files.length - shown.length;
-        b.setAttribute('aria-label', `Open the folder with ${more} more`);
-        b.append(mk('span', 'ahs-more', `+${more}`), mk('span', 'ahs-name', 'more'));
-        b.addEventListener('click', () => send({ type: 'agent_folder', id: a.id, files: true }));
-        grid.append(b); tiles.push(b);
+        moreBtn = mk('button', 'ahs-tile'); moreBtn.type = 'button';
+        moreCount = files.length - shown.length;
+        moreBtn.setAttribute('aria-label', tr(`Open the folder with ${moreCount} more`));
+        moreLabel = mk('span', 'ahs-name', t('ov.more', 'more'));
+        moreBtn.append(mk('span', 'ahs-more', `+${moreCount}`), moreLabel);
+        moreBtn.addEventListener('click', () => send({ type: 'agent_folder', id: a.id, files: true }));
+        grid.append(moreBtn); tiles.push(moreBtn);
       }
       inner.append(grid);
     }
     const label = R.agentOpenLabel(a.result);
     if (label) {
-      const foot = mk('div', 'ahs-foot'), open = mk('button', 'ahs-chip', label);
-      open.type = 'button';
-      if (a.result?.place?.name) open.title = a.result.place.name;
-      open.addEventListener('click', () => send({ type: 'agent_folder', id: a.id }));
-      foot.append(open);
+      const foot = mk('div', 'ahs-foot');
+      openBtn = mk('button', 'ahs-chip', label);
+      openBtn.type = 'button';
+      if (a.result?.place?.name) openBtn.title = a.result.place.name;
+      openBtn.addEventListener('click', () => send({ type: 'agent_folder', id: a.id }));
+      foot.append(openBtn);
       if (!files.length) foot.style.paddingTop = '10px';
       inner.append(foot);
     } else inner.lastElementChild.style.paddingBottom = '12px';
     el.append(inner);
-    const shelf = { id: a.id, el, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6 };
+    const shelf = { id: a.id, agent: a, el, x, needEl, moreBtn, moreLabel, moreCount, openBtn, fileTiles, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6 };
     shelf.d = sizeCanvas(mini, 24);
     x.addEventListener('click', () => { send({ type: 'agent_dismiss', id: a.id }); closeShelf(shelf, true); });
     shelves.unshift(shelf);
@@ -456,6 +464,28 @@
   // ---------- events from the sidecar ----------
   const api = {
     send: null,
+    retranslate() {
+      home.setAttribute('aria-label', t('ov.agents', 'Agents'));
+      for (const row of rows.values()) {
+        const yesSpan = row.x.querySelector('.yes');
+        if (yesSpan) yesSpan.textContent = t('panel.confirm', 'Confirm');
+        row.yes.textContent = t('ov.allow', 'Allow');
+        row.no.textContent = t('ov.dontAllow', "Don't allow");
+        if (row.leaving) row.status.textContent = row.pose === 'done' ? t('ov.done', 'Done') : t('ov.stopped', 'Stopped');
+        else paint(row);
+      }
+      countLine();
+      for (const s of shelves) {
+        const a = s.agent;
+        s.el.setAttribute('aria-label', tr(`What the agent did: ${a.title}`));
+        s.x.setAttribute('aria-label', tr(`Close ${a.title}`));
+        if (s.needEl && a.result?.needs_you) { s.needEl.textContent = t('ov.needsYou', 'Needs you: {what}', { what: a.result.needs_you }); s.needEl.title = s.needEl.textContent; }
+        for (const [b, fname] of s.fileTiles) b.setAttribute('aria-label', tr(`Open ${fname}`));
+        if (s.moreBtn) s.moreBtn.setAttribute('aria-label', tr(`Open the folder with ${s.moreCount} more`));
+        if (s.moreLabel) s.moreLabel.textContent = t('ov.more', 'more');
+        if (s.openBtn) { const lbl = R.agentOpenLabel(a.result); if (lbl) s.openBtn.textContent = lbl; }
+      }
+    },
     hatch(at) { mount(); startHatch(at); },
     hatchOff: endHatch,
     event(e, { from = null } = {}) {
@@ -469,22 +499,22 @@
         if (row?.leaving) return;
         if (!row) row = makeRow(a);
         row.agent = a;
-        if (row.x.disabled && a.state !== 'failed' && e.type === 'launch') row.x.disabled = false;
+        if (row.x.disabled && a.state !== 'failed' && e.type === 'launch') { row.x.disabled = false; row.stopping = false; }
         paint(row);
         showHome();
         if (fresh) {
-          if (e.type === 'launch') { launch(row, hatch ? [hatch.x, hatch.y] : from); say(`${a.title} started.`); }
+          if (e.type === 'launch') { launch(row, hatch ? [hatch.x, hatch.y] : from); say(tr(`${a.title} started.`)); }
           else openRow(row);
         }
-        if (e.type === 'ask') { S('remind'); say(`${a.title} is waiting for your yes: ${a.ask?.question ?? ''}`); }
+        if (e.type === 'ask') { S('remind'); say(tr(`${a.title} is waiting for your yes: ${a.ask?.question ?? ''}`)); }
         if (a.state === 'failed' && fresh) row.pose = 'fail';
         wake();
         return;
       }
       if (e.type === 'done') {
         S('done');
-        say(`${a.title} is done. ${a.result?.outcome ?? ''}`);
-        if (row) { if (armed === row) disarm(); row.agent = a; row.x.style.visibility = 'hidden'; row.ask.classList.remove('open'); row.status.textContent = 'Done'; removeRow(row, 'done');
+        say(tr(`${a.title} is done. ${a.result?.outcome ?? ''}`));
+        if (row) { if (armed === row) disarm(); row.agent = a; row.x.style.visibility = 'hidden'; row.ask.classList.remove('open'); row.status.textContent = t('ov.done', 'Done'); removeRow(row, 'done');
           // The last one out: its shelf takes the home's place as the home goes, so older shelves move just once.
           if (anyLive()) setTimeout(() => addShelf(a), reduce() ? 300 : 1100);
           else { nextShelves.push(a); setTimeout(() => glide(flushShelves), reduce() ? 700 : 1800); } }
@@ -493,7 +523,7 @@
       }
       if (e.type === 'fail') {
         S('error');
-        say(`${a.title} couldn't finish: ${a.reason ?? ''}`);
+        say(tr(`${a.title} couldn't finish: ${a.reason ?? ''}`));
         if (!row) { row = makeRow(a); openRow(row); }
         row.agent = a; row.pose = 'fail'; row.poseAt = now();
         paint(row); showHome(); wake();
@@ -501,11 +531,12 @@
       }
       if (e.type === 'gone') {
         S('poof');
-        say(`${a.title} stopped.`);
-        if (row) { if (armed === row) disarm(); row.status.textContent = 'Stopped'; row.ask.classList.remove('open'); removeRow(row, 'stop'); }
+        say(tr(`${a.title} stopped.`));
+        if (row) { if (armed === row) disarm(); row.status.textContent = t('ov.stopped', 'Stopped'); row.ask.classList.remove('open'); removeRow(row, 'stop'); }
       }
     },
   };
+  I18N()?.onChange?.(() => api.retranslate());
   R.agentHome = api;
 
   // ---------- clicks on a click-through overlay ----------

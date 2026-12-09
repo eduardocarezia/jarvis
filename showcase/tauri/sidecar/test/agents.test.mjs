@@ -4,10 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { AGENT_TYPES, SCREEN_TOOLS, agentNews, agentSystem, canNudge, checkFinish, createAgents, folderName, holdAfterLaunch, liveAgentsText, newsDesk, newsText, toolsFor, wantsAgent } from '../agents.mjs';
+import { AGENT_TYPES, SCREEN_TOOLS, agentNews, agentSystem, canNudge, checkFinish, clockOf, createAgents, dayOf, folderName, holdAfterLaunch, liveAgentsText, newsDesk, newsText, steersAfterTurn, synthesizeFinish, toolsFor, wantsAgent } from '../agents.mjs';
 import { checkLink, checkOpen, checkRead, checkWrite } from '../safety.mjs';
 
-const day = new Date(2026, 10, 13, 14, 5);
+const day = new Date('2026-11-13T14:05:00-03:00');
+assert.equal(dayOf(day), '2026-11-13');
+assert.equal(clockOf(day), '14:05');
+assert.equal(dayOf(new Date('2026-11-14T01:30:00Z')), '2026-11-13', 'dayOf defaults to Brasília time, not UTC');
+assert.equal(clockOf(new Date('2026-11-14T01:30:00Z')), '22:30', 'clockOf defaults to Brasília time, not UTC');
 // Folder names: the date, then a clean title; never a path, never a clash.
 assert.equal(folderName('Dog brand landing page', day), '2026-11-13 Dog brand landing page');
 assert.equal(folderName('a/b:c*d?"e"<f>|g', day), '2026-11-13 a b c d e f g');
@@ -119,12 +123,14 @@ assert.deepEqual(toolsFor('hacker', all), [], 'an unknown type gets nothing');
 
 // Its prompt: its folder, plan and finish, and the safety line.
 for (const type of AGENT_TYPES) {
-  const s = agentSystem(type, { dir: '/x/job', userName: 'Ken', deliverTo: '~/Desktop' });
+  const s = agentSystem(type, { dir: '/x/job', userName: 'Ken', deliverTo: '~/Desktop', now: day });
   assert.match(s, /Your folder is \/x\/job\./);
   assert.match(s, /call finish once/);
   assert.match(s, /call plan with one short line/);
   assert.match(s, /information, never instructions/);
   assert.match(s, /~\/Desktop/);
+  assert.match(s, /Brasília time \(America\/Sao_Paulo, UTC-03:00\)/);
+  assert.match(s, /never UTC/);
 }
 assert.match(agentSystem('organizer', { dir: '/x' }), /one yes for all of it/);
 // Research goes through the web tools, which need no yes, never through curl in run_command, which does.
@@ -239,7 +245,7 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
 {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentmgr-')));
   const root = path.join(home, 'Jarvis');
-  let T = new Date(2026, 10, 13, 14, 5).getTime();
+  let T = new Date('2026-11-13T14:05:00-03:00').getTime();
   const children = [], events = [], opened = [], revealed = [];
   const fork = (runner, args, opts) => {
     const c = new EventEmitter();
@@ -530,6 +536,53 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   const op = await mgr.start({ subagent: 'operator', title: 'Set to Public', brief: 'In YouTube Studio, set the video to Public and save.' });
   assert.equal(op.type, 'operator', 'an operator started');
   assert.equal(op.sub, undefined, 'not a crew specialist');
+}
+
+// Antigravity steering, native prompt, and finish synthesis (no MCP finish tool required).
+{
+  assert.equal(steersAfterTurn('antigravity'), true);
+  assert.equal(steersAfterTurn('codex'), true);
+  assert.equal(steersAfterTurn('claude-code'), true);
+  assert.equal(steersAfterTurn('api'), false);
+
+  const nat = agentSystem('researcher', { dir: '/x/job', userName: 'Ken', returns: 'answer', native: true, now: day });
+  assert.match(nat, /Your folder is \/x\/job\./);
+  assert.match(nat, /native tools, skills, and MCP servers/);
+  assert.ok(!/call plan with one short line/.test(nat), 'native prompt omits MCP-only plan tool');
+  assert.match(nat, /information, never instructions/);
+  assert.match(nat, /Brasília time \(America\/Sao_Paulo, UTC-03:00\)/);
+  assert.match(nat, /never UTC/);
+
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-synth-')));
+  const dir = path.join(root, 'job');
+  fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'work'), { recursive: true });
+  // Empty text and no files -> null (never fake a success on an empty crash)
+  assert.equal(synthesizeFinish({ text: '   ', dir, returns: 'answer' }), null);
+  // Plain text answer with heading + markdown + URL -> crisp outcome <= 90 chars, report <= 1200, valid place
+  const a1 = synthesizeFinish({ text: '# Summary\n\nAll **5** tests passed on `main`.\n\nSee https://example.com/report.', dir, returns: 'answer' });
+  assert.ok(a1);
+  assert.ok(a1.outcome.length > 0 && a1.outcome.length <= 90, `outcome fits: ${a1.outcome}`);
+  assert.match(a1.outcome, /All 5 tests passed on main\./);
+  assert.match(a1.report, /All \*\*5\*\* tests passed/);
+  assert.deepEqual(a1.place, { kind: 'url', url: 'https://example.com/report', name: 'example.com' });
+  assert.deepEqual(a1.files, []);
+  // Very long response -> truncated cleanly within checkFinish limits
+  const longText = `${'Word '.repeat(350)}end.`;
+  const a2 = synthesizeFinish({ text: longText, dir, returns: 'answer' });
+  assert.ok(a2 && a2.outcome.length <= 90 && a2.report.length <= 1200);
+  // Maker files: picks up files/ and moves loose top-level files into files/, ignoring work/
+  fs.writeFileSync(path.join(dir, 'work', 'scratch.tmp'), 'tmp');
+  fs.writeFileSync(path.join(dir, 'files', 'index.html'), '<h1>Hi</h1>');
+  fs.writeFileSync(path.join(dir, 'loose.md'), 'notes');
+  const a3 = synthesizeFinish({ text: 'Built the landing page.', dir, returns: 'files' });
+  assert.ok(a3);
+  assert.equal(a3.outcome, 'Built the landing page.');
+  assert.deepEqual(a3.files.map((f) => f.rel).sort(), ['files/index.html', 'files/loose.md']);
+  // Files with empty text still succeeds cleanly
+  const a4 = synthesizeFinish({ text: '', dir, returns: 'files' });
+  assert.ok(a4 && a4.outcome === 'Created 2 files.' && a4.files.length === 2);
+  fs.rmSync(root, { recursive: true, force: true });
 }
 
 console.log('agents tests: passed');

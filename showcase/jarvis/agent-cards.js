@@ -4,6 +4,10 @@
 (() => {
   const R = window.Jarvis;
   const { clamp } = R;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
   const G = R.glass;
   const BODY = `400 13px ${G.MONO}`, NOW = `500 13px ${G.MONO}`, SMALL = `400 11px ${G.MONO}`, HEAD = `500 10px ${G.MONO}`;
   const now = () => performance.now() / 1000;
@@ -39,7 +43,8 @@
       const before = this.steps ?? [];
       this.steps = (e.steps ?? []).map((s, i) => ({ ...s, at: before[i]?.state === s.state ? before[i].at : now() }));
       for (const [i, s] of this.steps.entries()) if (!fresh && before[i] && before[i].state !== s.state && (s.state === 'ok' || s.state === 'bad')) k.S(s.state === 'ok' ? 'tick' : 'error');
-      this.head = String(e.head ?? 'your request').toLowerCase();
+      this.headRaw = e.head ?? 'your request';
+      this.head = tr(String(this.headRaw)).toLowerCase();
       this.lay = null;
       if (e.final) this.close(k, 4.5);
     }
@@ -71,9 +76,9 @@
         ctx.fillStyle = 'rgba(120,255,226,0.06)'; ctx.fillRect(x + 2, y + 2, w - 4, 24);
         ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
         [0, 1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
-        G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
+        G.typed(ctx, tr(String(this.headRaw ?? this.head ?? 'your request')).toLowerCase(), x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         const steps = this.steps ?? [], done = steps.filter((s) => s.state === 'ok' || s.state === 'bad').length;
-        G.typed(ctx, `${done} of ${steps.length}`, x + w - 14, y + 14, HEAD, G.DIM, 1, { anchor: 'end' });
+        G.typed(ctx, t('ov.ofTotal', '{done} of {total}', { done, total: steps.length }), x + w - 14, y + 14, HEAD, G.DIM, 1, { anchor: 'end' });
         ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
         L.rows.forEach((r, n) => {
           const s = steps[r.i], ra = a - 0.12 - n * 0.06;

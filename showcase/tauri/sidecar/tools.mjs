@@ -255,7 +255,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, routeAntigravity = null, selfImprove = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -285,10 +285,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     return toScreen(lastShot, x, y);
   }
   // The control that read_window listed at this id, wherever it is now.
-  async function liveControls(spec) {
+  // For MCP Live calls (`allowRecentMs > 0`), allow a same-window read captured within the grace window even
+  // when a live voice filler turn bumped `turn`, because `rematch()` still verifies the control live on the fresh walk.
+  async function liveControls(spec, { allowRecentMs = 0 } = {}) {
     // Only the controls: the page's text isn't needed to re-find ids.
     const fresh = await hands('ui', spec, 'controls');
-    const problem = readProblem(lastRead, fresh.window.id, turn);
+    const recentSameWindow = allowRecentMs > 0
+      && lastRead
+      && lastRead.win === fresh.window.id
+      && typeof lastRead.at === 'number'
+      && (Date.now() - lastRead.at) <= allowRecentMs;
+    const problem = recentSameWindow ? null : readProblem(lastRead, fresh.window.id, turn);
     if (problem) throw beforeRunning(problem);
     return (id) => {
       const c = rematch(lastRead.controls[id - 1], fresh.controls, id);
@@ -332,7 +339,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       if (t === 'front' || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
       return read();
     });
-    lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn, at: Date.now() };
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
     if (!res.controls.length) return `${head}\n${res.note}`;
@@ -828,11 +835,57 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // The hands helper's tools: on macOS always (they explain what's missing), elsewhere when the helper is there.
     ...(process.platform === 'darwin' || HANDS ? [
       {
-        name: 'list_windows', description: 'List the open app windows (app, title, id), front to back.',
+        name: 'list_windows', description: 'List the open app windows (app, title, id, bounds), front to back.',
         parameters: z.object({}),
         execute: async () => {
           const res = await hands('windows');
-          return res.windows.map((w) => `window:${w.id}  ${w.app}${w.title ? ` — ${w.title}` : ''}${w.frontApp ? '  (frontmost app)' : ''}`).join('\n') || 'No windows open.';
+          return res.windows.map((w) => `window:${w.id}  ${w.app}${w.title ? ` — ${w.title}` : ''}${Array.isArray(w.bounds) ? `  [${w.bounds.join(',')}]` : ''}${w.frontApp ? '  (frontmost app)' : ''}`).join('\n') || 'No windows open.';
+        },
+      },
+      {
+        name: 'manage_window',
+        description: "Move, resize, tile, arrange side-by-side, maximize, center, minimize, unminimize, fullscreen, or focus macOS app windows. action: 'left', 'right', 'top', 'bottom', 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'left_third', 'center_third', 'right_third', 'left_two_thirds', 'right_two_thirds', 'maximize', 'center', 'resize', 'move', 'bounds', 'side_by_side', 'focus', 'minimize', 'unminimize', or 'fullscreen'. target: 'front', an app name ('Antigravity', 'Chrome', 'Safari', 'Terminal'), or 'window:<id>' from list_windows. For 'side_by_side', optionally pass other_target for the right-hand window (defaults to the next open window). For 'resize', 'move', 'center', or 'bounds', pass width/height/x/y as screen points OR fractions of the screen (0 to 1, e.g. width: 0.5, height: 0.8).",
+        parameters: z.object({
+          action: z.enum([
+            'left', 'right', 'top', 'bottom',
+            'top_left', 'top_right', 'bottom_left', 'bottom_right',
+            'left_third', 'center_third', 'right_third', 'left_two_thirds', 'right_two_thirds',
+            'maximize', 'center', 'resize', 'move', 'bounds', 'side_by_side',
+            'focus', 'minimize', 'unminimize', 'fullscreen',
+          ]),
+          target: z.string().optional(),
+          other_target: z.string().optional(),
+          x: z.number().optional(),
+          y: z.number().optional(),
+          width: z.number().optional(),
+          height: z.number().optional(),
+          screen: z.number().int().optional(),
+          focus: z.boolean().optional(),
+        }),
+        executionMode: 'sequential',
+        execute: async ({ action, target = 'front', other_target, x, y, width, height, screen, focus }) => {
+          if (!allowActions()) throw new Error(actionsOff);
+          agentChangesScreen();
+          const plan = {
+            action,
+            target: String(target || 'front'),
+            ...(other_target ? { otherTarget: String(other_target) } : {}),
+            ...(Number.isFinite(x) ? { x } : {}),
+            ...(Number.isFinite(y) ? { y } : {}),
+            ...(Number.isFinite(width) ? { width } : {}),
+            ...(Number.isFinite(height) ? { height } : {}),
+            ...(Number.isInteger(screen) ? { screen } : {}),
+            ...(typeof focus === 'boolean' ? { focus } : {}),
+          };
+          const res = await hands('window', JSON.stringify(plan));
+          if (res.action === 'side_by_side' && res.left && res.right) {
+            const lw = res.left.window ?? {};
+            const rw = res.right.window ?? {};
+            return `Arranged side by side: ${lw.app || 'left'} [${(res.left.after ?? []).join(',')}] on the left and ${rw.app || 'right'} [${(res.right.after ?? []).join(',')}] on the right.`;
+          }
+          const w = res.window ?? {};
+          const after = Array.isArray(res.after) ? ` [${res.after.join(',')}]` : '';
+          return `${w.app || target}: ${res.action || action} applied${after}.`;
         },
       },
       {
@@ -846,6 +899,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         description: "Do things in another app for the user: click, fill in forms, pick from dropdowns and date pickers, scroll, press keys. Steps run in order; put a whole task in one call. {do:'click_text', text} clicks a link, button or tab by its visible words (no read_window needed). {do:'fill', field, text} fills one text field: field is its label or placeholder as shown (or id), it replaces the text and checks it took; use one fill per field, never click a label and type. {do:'choose', field, option} picks an option in a dropdown, select menu, type-to-search box or picker: it opens it, types or scrolls through the list (hundreds of options, even lists that only load rows as they scroll) and picks; field is its label or id. Never scroll a dropdown list yourself. To go to a web address, use the open tool (instant), not the address bar. To search a site that has a search page (YouTube, Google, Amazon, Wikipedia…), open its search URL (e.g. https://www.youtube.com/results?search_query=…) instead of typing into its search box, unless the user asks you to use the box: then fill it (fill replaces any old search) and press return. Many identical buttons or fields (a Reply under every post): add near, words from that item (author or first words of the post), to click_text or fill and it uses the one belonging to that item, scrolling to it. {do:'scroll', direction:'down'|'up'|'left'|'right', amount, text or id} scrolls the page, or the list or panel under that text or control; needed only for content that loads as you scroll: {do:'scroll', direction:'down', to_end:true} keeps going until the feed stops loading more, in one step; then read_window lists everything that loaded. Things already on the page don't need scrolling: click_text, fill and draw find them anywhere on it and scroll there themselves. {do:'click', id}; {do:'key', key} e.g. 'return', 'tab', 'escape'; {do:'type', text} only when the cursor is already in a text field; {do:'click_at', x, y} pixels in your latest screenshot, last resort; {do:'wait', seconds}. Dates: fill the date field with the date as the page shows dates (e.g. 10/30/2026); if a calendar opens instead, choose the month and year, then click_text the day (its label often reads like 'Choose Friday, October 30th, 2026'). After the steps the result lists the window's controls and text as they are now (after scrolls too), with fresh ids and field values, so check them there instead of calling read_window again. Every item on a long page ('reply to each post'): scroll with to_end if it loads more, one read_window, then one act_in_app call doing every item with near. Never survey a page by scrolling and screenshotting, and never stop at the first screenful. Never submit payments, send messages or delete things unless the user clearly asked for exactly that; showing or pointing at a button is not a request to click it. Clicks on delete, pay, send or sign-out buttons always ask the user first, so when they asked you to click one, call act_in_app right away instead of asking in your reply; the app asks them. After a click that sends (Reply, Send, Post, Comment, Submit), take_screenshot to check it went through before saying so.",
         parameters: z.object({
           target: z.string().optional(),
+          foreground: z.boolean().optional(),
           steps: z.array(z.object({
             // read_window and take_screenshot aren't steps (the result already shows the window), but models put them
             // in anyway; they're dropped instead of failing the whole call.
@@ -856,7 +910,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           })).min(1).max(40),
         }),
         executionMode: 'sequential',
-        execute: async ({ target = 'front', steps: given }, ctx) => {
+        execute: async ({ target = 'front', steps: given, foreground = false }, ctx) => {
           const asked = String(target || 'front');
           const steps = given.filter((s) => !['read_window', 'take_screenshot', 'screenshot'].includes(s.do));
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
@@ -871,13 +925,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             return `${r} (went straight to the address instead of typing it)`;
           }
           // Stay on the exact window read for this request: an app can have several, and keystrokes must land in this one.
-          const sameApp = lastRead?.turn === turn && (asked === 'front' || (lastRead.app ?? '').toLowerCase().includes(asked.toLowerCase()) || (asked.toLowerCase() === 'browser'));
+          const recentMcpRead = Boolean(ctx?.allowRecentRead) && lastRead && typeof lastRead.at === 'number' && (Date.now() - lastRead.at) <= 60_000;
+          const sameApp = (lastRead?.turn === turn || recentMcpRead) && (asked === 'front' || (lastRead.app ?? '').toLowerCase().includes(asked.toLowerCase()) || (asked.toLowerCase() === 'browser'));
           const t = sameApp ? `window:${lastRead.win}` : asked;
           // Ids up to the first click come from read_window; after a click the helper re-reads the page itself.
           const firstClick = steps.findIndex((s) => s.do === 'click' || s.do === 'click_text');
           const upTo = firstClick < 0 ? steps.length : firstClick + 1;
           const spec = t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
-          const live = steps.slice(0, upTo).some((s) => s.id != null) ? await liveControls(spec) : null;
+          const live = steps.slice(0, upTo).some((s) => s.id != null) ? await liveControls(spec, { allowRecentMs: ctx?.allowRecentRead ? 60_000 : 0 }) : null;
           const mapped = [];
           for (const [i, s] of steps.entries()) {
             if (s.do === 'click_at' && s.x != null && s.y != null) { const [x, y] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true }); }
@@ -907,7 +962,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             }
             delete s.label;
           }
-          const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };
+          const plan = { steps: mapped, ...(foreground ? { foreground: true } : {}), ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };
           const act = () => runAct(plan, ctx);
           let res;
           try {
@@ -932,7 +987,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             const note = (res.done ?? []).some((d) => /couldn't confirm the field took it/.test(d))
               ? '\nNot confirmed: the typed text couldn\'t be read back, so it may not be there. take_screenshot and check the text is in the field (or posted, with the box cleared) before telling the user it was done, sent or replied; if it isn\'t, say so.' : '';
             if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${note}`;
-            lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+            lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn, at: Date.now() };
             return `In ${res.window.app}: ${res.done.join(', ')}.${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
           }
         },
@@ -1231,6 +1286,39 @@ A drawing stays until the user clears it or the window changes; your next drawin
       description: 'End the running focus block early, when they say they\'re done or want to stop.',
       parameters: z.object({}),
       execute: async () => focus.stop(),
+    }] : []),
+    ...(routeAntigravity ? [{
+      name: 'antigravity_route',
+      description: `Resolve the target Antigravity project and find open or recent relevant Antigravity chats before calling send_agent for coding or project work. Pass the user's request and optional project name or path if mentioned. Returns JSON with status ('self_improve' | 'needs_project' | 'ready'), resolved project, open/matching chats, recommendation ('ask_resume' | 'new_chat'), and a natural spoken question when clarification is needed.`,
+      parameters: z.object({
+        request: z.string().min(1).max(2000),
+        project: z.string().max(200).optional(),
+      }),
+      execute: async ({ request, project }) => {
+        const res = await routeAntigravity({ request, projectHint: project ?? '' });
+        return typeof res === 'string' ? res : JSON.stringify(res);
+      },
+    }] : []),
+    ...(selfImprove ? [{
+      name: 'self_improve_jarvis',
+      description: `Autonomously modify, fix, or improve Jarvis itself in the background using Antigravity Swarm, mandatory verification tests, signed build, and automatic rollback protection. Use action='start' with request when ${userName} asks to change, fix, or add something in Jarvis itself; action='status' to inspect progress; action='apply' to apply and restart when awaiting_restart; action='cancel' to abort an active or pending update.`,
+      parameters: z.object({
+        action: z.enum(['start', 'status', 'apply', 'cancel']),
+        request: z.string().max(4000).optional(),
+      }),
+      execute: async ({ action, request }) => {
+        let res;
+        if (action === 'start') res = await selfImprove.start(request ?? '');
+        else if (action === 'status') res = await selfImprove.status();
+        else if (action === 'apply') res = await selfImprove.applyPendingUpdate();
+        else if (action === 'cancel') res = await selfImprove.cancel();
+        else throw new Error(`Unknown self_improve_jarvis action: ${action}`);
+        if (res && typeof res === 'object' && 'done' in res) {
+          const { done: _done, ...pubRes } = res;
+          return JSON.stringify(pubRes);
+        }
+        return typeof res === 'string' ? res : JSON.stringify(res);
+      },
     }] : []),
   ];
 

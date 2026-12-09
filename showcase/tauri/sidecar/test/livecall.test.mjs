@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createLiveBrain } from '../livebrain.mjs';
-import { cancelHighlightOpen, createLiveCall, liveErrorText, lookAtArea, openForHighlight } from '../livecall.mjs';
+import { PREBUFFER_MAX_MS, cancelHighlightOpen, createLiveCall, liveErrorText, lookAtArea, nextAgentCaptionDelta, openForHighlight } from '../livecall.mjs';
 import { holdAfterLaunch } from '../agents.mjs';
 
 const fakeTransport = () => {
@@ -377,10 +377,10 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   const swift = fs.readFileSync(new URL('../../src-tauri/voice/main.swift', import.meta.url), 'utf8');
   assert.match(swift, /private func wakeAllowed[^]{0,300}!\(liveMode && liveWanted\)/, 'the helper listens for the wake word in Live while no call has the mic');
   assert.doesNotMatch(swift.slice(swift.indexOf('private func wakeAllowed'), swift.indexOf('private func startWake')), /&& !liveMode &&/, 'not only in Classic');
-  assert.match(swift, /if liveMode \{ stopWake\(\); wakeCooldownUntil = now \+ Self\.wakeCooldown; emit\(\["type": "live_wake"\]\); return \}/, 'heard in Live: report live_wake instead of starting a take');
-  assert.match(swift, /func setLiveCapture[^]{0,200}if phase == \.wake \{ stopWake\(\) \}/, "the call's mic takes over from wake listening");
+  assert.match(swift, /private func fireLiveWake[^]{0,500}stopWake\(\)[^]{0,120}wakeCooldownUntil = now \+ Self\.wakeCooldown[^]{0,200}"type": "live_wake"/, 'heard in Live: report live_wake instead of starting a take');
+  assert.match(swift, /func setLiveCapture[^]{0,300}if phase == \.wake \{ stopWake\(\) \}/, "the call's mic takes over from wake listening");
   const voiceRs = fs.readFileSync(new URL('../../src-tauri/src/voice.rs', import.meta.url), 'utf8');
-  assert.match(voiceRs, /Some\("live_wake"\) => Some\(json!\(\{ "type": "live_wake" \}\)\)/, 'Rust passes live_wake on to the sidecar');
+  assert.match(voiceRs, /Some\("live_wake"\) => \{[^]{0,260}"type": "live_wake"/, 'Rust passes live_wake on to the sidecar');
   assert.match(src, /m\.type === 'live_hangup'\) \{ if \(!liveCall\.hangUp\(m\.via === 'esc' \? 'esc' : 'tap'\)\) ui\(\{ kind: 'live', state: 'closed' \}\); \}/,
     "the overlay's Esc hangs up through the same path, and with no call left (a respawned sidecar) it still tells the overlay the call is closed so Esc is let go");
   // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
@@ -471,6 +471,195 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /m\.type === 'live_cancel'\) cancelHighlightOpen\(liveCall\)/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/voice.rs', import.meta.url), 'utf8');
   assert.match(rust, /Some\("live_cancel"\) => Some\(json!\(\{ "type": "live_cancel" \}\)\)/, 'the shell passes live_cancel straight to the sidecar');
+}
+
+{ // Pre-connect audio ring buffer: PCM arriving while connecting is buffered (capped at prebufferMaxMs, dropping oldest)
+  // and flushed in order the moment listening starts; hanging up while connecting clears the buffer.
+  assert.equal(PREBUFFER_MAX_MS, 3000);
+  const mkPcm = (tag, ms = 100) => {
+    const b = Buffer.alloc(16 * ms * 2);
+    b.writeInt16LE(tag, 0);
+    return b.toString('base64');
+  };
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const t = fakeTransport();
+  const sends = [];
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: async (p) => { await gate; return t.connect(p); }, key: 'k', tools: [], system: () => 'x' }),
+    ui: () => {}, send: (m) => sends.push(m), ask: async () => null, toClassic: () => {},
+    prebufferMaxMs: 250,
+  });
+  const opening = call.toggle();
+  await until(() => call.open);
+  // Push 4 frames × 100 ms = 400 ms while still connecting -> ring buffer cap (250 ms) keeps newest 2 frames (tag 3, 4)!
+  const f1 = mkPcm(1, 100), f2 = mkPcm(2, 100), f3 = mkPcm(3, 100), f4 = mkPcm(4, 100);
+  call.pcm(f1, 0.8);
+  call.pcm(f2, 0.8);
+  call.pcm(f3, 0.8);
+  call.pcm(f4, 0.8);
+  assert.equal(t.calls.length, 0, 'still connecting');
+  release();
+  await opening;
+  const sentAudio = t.calls[0].sent.filter((m) => m.realtime?.audio).map((m) => m.realtime.audio.data);
+  assert.deepEqual(sentAudio, [f3, f4], 'flushes newest pre-buffered frames in order on listening');
+  call.hangUp('tap');
+
+  // Cancelled while connecting: buffered audio never leaks into the next call.
+  let release2, attempt2 = 0;
+  const gate2 = new Promise((r) => { release2 = r; });
+  const t2 = fakeTransport();
+  const call2 = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({
+      emit,
+      connect: async (p) => { if (attempt2++ === 0) await gate2; return t2.connect(p); },
+      key: 'k', tools: [], system: () => 'x',
+    }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+  });
+  const op2 = call2.toggle();
+  await until(() => call2.open);
+  call2.pcm(f1, 0.9);
+  call2.hangUp('tap');
+  release2();
+  await op2;
+  const prevCalls = t2.calls.length;
+  await call2.toggle();
+  await until(() => t2.calls.length > prevCalls);
+  assert.equal(t2.calls.at(-1).sent.filter((m) => m.realtime?.audio).length, 0, 'cancelled call prebuffer does not leak');
+  call2.hangUp('tap');
+}
+
+{ // Neural VAD-gated CUT_IN: loud non-speech noise (low vad) never interrupts Jarvis, while sustained high vad (>= threshold for >= 220 ms) does.
+  const mkTone = (amp, ms = 60) => {
+    const b = Buffer.alloc(16 * ms * 2);
+    for (let i = 0; i < 16 * ms; i++) b.writeInt16LE(amp, i * 2);
+    return b.toString('base64');
+  };
+  let thresh = 0.65;
+  const t = fakeTransport();
+  const uis = [];
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'x' }),
+    ui: (m) => uis.push(m), send: () => {}, ask: async () => null, toClassic: () => {},
+    vadThreshold: () => thresh,
+  });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } });
+  const stops = () => uis.filter((m) => m.kind === 'speech' && m.stop).length;
+  const before = stops();
+  // 10 loud frames (600 ms!) with LOW neural VAD (0.20) -> background noise must NOT cut in!
+  for (let i = 0; i < 10; i++) call.pcm(mkTone(12000, 60), 0.20);
+  assert.equal(stops(), before, 'loud noise with low RNNoise VAD never interrupts Jarvis');
+  // Short 120 ms speech spike (< 220 ms hold) -> does NOT cut in.
+  call.pcm(mkTone(4000, 60), 0.90);
+  call.pcm(mkTone(4000, 60), 0.90);
+  call.pcm(mkTone(4000, 60), 0.10); // resets hold
+  assert.equal(stops(), before, 'brief high-VAD spike under 220 ms does not cut in');
+  // Strong threshold (0.82): vad 0.72 stays below gate.
+  thresh = 0.82;
+  for (let i = 0; i < 6; i++) call.pcm(mkTone(4000, 60), 0.72);
+  assert.equal(stops(), before, 'respects dynamic vadThreshold (0.82)');
+  // Sustained vad 0.88 for 240 ms (>= 220 ms) -> cuts in cleanly!
+  for (let i = 0; i < 4; i++) call.pcm(mkTone(4000, 60), 0.88);
+  assert.equal(stops(), before + 1, 'sustained high neural VAD interrupts speech cleanly');
+  call.hangUp('tap');
+}
+
+{ // Queued pushNote (live_wake with detected question) & Smart Live Idle Auto-Hangup.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const t = fakeTransport();
+  const logs = [];
+  let idleFired = 0;
+  let idleSetting = 0.08; // 80 ms for fast unit test
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: async (p) => { await gate; return t.connect(p); }, key: 'k', tools: [], system: () => 'x' }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+    log: (k, d) => logs.push([k, d]),
+    idleSecs: () => idleSetting,
+    onIdleHangUp: () => { idleFired++; },
+  });
+  const opening = call.toggle();
+  await until(() => call.open);
+  assert.equal(call.pushNote('Quanto é 12 + 5?'), true, 'queues question while connecting');
+  release();
+  await opening;
+  assert.deepEqual(t.calls[0].sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text), ['Quanto é 12 + 5?'], 'flushes queued question on listening');
+  // While speaking/thinking, idle timer must NOT hang up!
+  t.calls[0].server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(call.open, true, 'does not auto-hang up while Jarvis is speaking');
+  assert.equal(idleFired, 0);
+  // Once turn completes and returns to quiet listening -> auto-hangs up after idleSecs!
+  t.calls[0].server({ serverContent: { turnComplete: true } });
+  await until(() => !call.open, 1000);
+  assert.equal(idleFired, 1, 'onIdleHangUp called once');
+  assert.equal(logs.find(([k]) => k === 'live_end')?.[1]?.why, 'idle', 'logged with why=idle');
+}
+
+{ // Defensive caption streaming: revised-prefix accent/punctuation/reflow updates emit ONLY the new suffix
+  // (0 cut words, 0 duplicated words), and transient shorter redraws are ignored without corrupting turn.shown.
+  assert.deepEqual(
+    nextAgentCaptionDelta('A capital do Brasil e', 'A capital do Brasil é Brasília.'),
+    { delta: ' Brasília.', nextShown: 'A capital do Brasil é Brasília.' },
+  );
+  assert.deepEqual(
+    nextAgentCaptionDelta('A capital do Brasil e Brasilia.', 'A capital do Brasil é Brasília.'),
+    { delta: '', nextShown: 'A capital do Brasil é Brasília.' },
+  );
+  assert.deepEqual(
+    nextAgentCaptionDelta('Olá tudo bem', 'Olá, tudo bem? Como posso ajudar?'),
+    { delta: '? Como posso ajudar?', nextShown: 'Olá, tudo bem? Como posso ajudar?' },
+  );
+  assert.deepEqual(
+    nextAgentCaptionDelta('A capital do Brasil é Brasília.', 'A capital do'),
+    { delta: '', nextShown: 'A capital do Brasil é Brasília.' },
+  );
+
+  let emitBrain;
+  const uis = [];
+  const learned = [];
+  const call = createLiveCall({
+    makeBrain: async (emit) => {
+      emitBrain = emit;
+      return {
+        handlesAudio: true,
+        quiet: () => true,
+        async start() { emit({ type: 'state', state: 'listening' }); },
+        stop() {},
+        pushAudio() {},
+        pushImage() {},
+        news() {},
+      };
+    },
+    ui: (m) => uis.push(m),
+    send: () => {},
+    ask: async () => null,
+    toClassic: () => {},
+    onEnd: (msgs) => learned.push(...msgs),
+  });
+  await call.toggle();
+  emitBrain({ type: 'turn' });
+  emitBrain({ type: 'caption', who: 'user', text: 'Qual a capital do ', done: false });
+  emitBrain({ type: 'caption', who: 'user', text: 'Qual a capital do Brasil?', done: false });
+  // Transient shorter redraw must not shrink recorded user caption!
+  emitBrain({ type: 'caption', who: 'user', text: 'Qual a capital', done: false });
+  emitBrain({ type: 'caption', who: 'user', text: 'Qual a capital do Brasil?', done: true });
+
+  // Agent caption streams with an accent revision (`e` -> `é`), transient truncation, and final accent fix:
+  emitBrain({ type: 'caption', who: 'jarvis', text: 'A capital do Brasil e', done: false });
+  emitBrain({ type: 'caption', who: 'jarvis', text: 'A capital do Brasil é Brasília.', done: false });
+  emitBrain({ type: 'caption', who: 'jarvis', text: 'A capital do', done: false }); // transient shorter redraw
+  emitBrain({ type: 'caption', who: 'jarvis', text: 'A capital do Brasil é Brasília.', done: true });
+
+  const streamed = uis.filter((m) => m.kind === 'agent' && m.e.type === 'text').map((m) => m.e.text);
+  assert.deepEqual(streamed, ['A capital do Brasil e', ' Brasília.'], 'emits only unseen suffix on revised prefix (0 repeats, 0 cuts)');
+  call.hangUp('tap');
+  assert.equal(learned.find((m) => m.role === 'user')?.content, 'Qual a capital do Brasil?');
+  assert.equal(learned.find((m) => m.role === 'assistant')?.content?.[0]?.text, 'A capital do Brasil é Brasília.');
 }
 
 console.log('livecall tests passed');

@@ -18,6 +18,9 @@ import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 export const LIVE_IN_RATE = 16000;
 export const LIVE_OUT_RATE = 24000;
 const RETRIES = 3; // reconnects in a row with nothing heard back before giving up
+const RECONNECT_BACKOFF_MS = [0, 500, 1500]; // 1st resume is instant; consecutive retries back off
+const GOAWAY_GRACE_MS = 4000; // max wait to finish speaking before reconnecting on goAway
+const THINKING_STALL_MS = 45_000; // recover if thinking stalls silently without server messages
 
 // The real socket, loaded only when a call is made.
 export const geminiConnect = (key, load = () => import('@google/genai')) => async (params) => {
@@ -41,15 +44,39 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, duplex = true, connect, stallMs = THINKING_STALL_MS }) {
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
+  let pendingGoAway = false, goAwayTimer = null, retryTimer = null, stallTimer = null;
   const live = { state: 'closed' };
-  const setState = (s) => { if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); } };
+  const clearTimers = () => {
+    if (goAwayTimer) { clearTimeout(goAwayTimer); goAwayTimer = null; }
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+  };
+  const armStall = (s) => {
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+    if (s !== 'thinking' || !stallMs || stallMs <= 0) return;
+    stallTimer = setTimeout(() => {
+      stallTimer = null;
+      if (stopped || live.state !== 'thinking') return;
+      if (handle) open(true);
+      else setState('listening');
+    }, stallMs);
+    stallTimer.unref?.();
+  };
+  const setState = (s) => {
+    if (live.state !== s) {
+      live.state = s;
+      armStall(s);
+      emit({ type: 'state', state: s });
+    }
+  };
   // Hangs up: the session is closed and anything still arriving from it is ignored.
   const hangUp = () => {
-    stopped = true; gen++;
+    stopped = true; gen++; pendingGoAway = false;
+    clearTimers();
     try { session?.close(); } catch {}
     session = null;
   };
@@ -65,22 +92,50 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     heard = said = ''; audioOut = false; turn++; userTurn = true;
   };
 
-  const config = () => ({
-    responseModalities: ['AUDIO'],
-    ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
-    systemInstruction: val(systemInstruction),
-    ...(val(tools) ? { tools: val(tools) } : {}),
-    inputAudioTranscription: {},
-    outputAudioTranscription: {},
-    contextWindowCompression: { slidingWindow: {} },
-    sessionResumption: handle ? { handle } : {},
-    realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
-  });
+  const config = () => {
+    const isDuplex = val(duplex) !== false;
+    return {
+      responseModalities: ['AUDIO'],
+      ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
+      systemInstruction: val(systemInstruction),
+      ...(val(tools) ? { tools: val(tools) } : {}),
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      contextWindowCompression: { slidingWindow: {} },
+      sessionResumption: handle ? { handle } : {},
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          disabled: false,
+          startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+          endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+          prefixPaddingMs: 250,
+          silenceDurationMs: 900,
+        },
+        ...(isDuplex ? {} : { activityHandling: 'NO_INTERRUPTION' }),
+      },
+    };
+  };
 
   function onMessage(m) {
     tries = 0;
+    if (live.state === 'thinking') armStall('thinking');
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
-    if (m.goAway) { if (handle) open(true); return; }
+    if (m.goAway) {
+      if (!handle) return;
+      // If Jarvis is mid-sentence and time allows, finish the current turn before swapping sockets.
+      if (live.state === 'speaking' && !pendingGoAway) {
+        pendingGoAway = true;
+        goAwayTimer = setTimeout(() => {
+          goAwayTimer = null;
+          if (!stopped && pendingGoAway && handle) { pendingGoAway = false; open(true); }
+        }, GOAWAY_GRACE_MS);
+        goAwayTimer.unref?.();
+        return;
+      }
+      pendingGoAway = false;
+      open(true);
+      return;
+    }
     if (userTurn && m.serverContent?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
     if (m.toolCall) {
       setState('thinking');
@@ -91,14 +146,19 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     if (!c) return;
     if (c.interrupted) {
       emit({ type: 'interrupted' });
-      audioOut = false; said = ''; turn++;
+      heard = ''; said = ''; audioOut = false; turn++; userTurn = true;
       setState('listening');
+      if (pendingGoAway && handle) { pendingGoAway = false; open(true); }
+      return;
     }
     if (c.inputTranscription?.text) {
       heard += c.inputTranscription.text;
       emit({ type: 'caption', who: 'user', text: heard, done: false });
     }
+    let hasOutputPart = false;
     for (const p of c.modelTurn?.parts ?? []) {
+      if (p?.thought) continue;
+      hasOutputPart = true;
       const d = p.inlineData;
       if (!d?.data || !/^audio\//.test(d.mimeType ?? '')) continue;
       audioOut = true;
@@ -106,12 +166,20 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       emit({ type: 'audio', id: `live-${turn}`, rate: Number(d.mimeType.match(/rate=(\d+)/)?.[1]) || LIVE_OUT_RATE, pcm: d.data });
     }
     // Thinking starts with her first output that isn't already her voice (or a tool call), never while they still talk.
-    if (live.state === 'listening' && (c.modelTurn?.parts?.length || c.outputTranscription?.text)) setState('thinking');
+    if (live.state === 'listening' && (hasOutputPart || c.outputTranscription?.text)) setState('thinking');
     if (c.outputTranscription?.text) {
       said += c.outputTranscription.text;
       emit({ type: 'caption', who: 'jarvis', text: said, done: false });
     }
-    if (c.turnComplete) { endTurn(); setState('listening'); }
+    if (c.turnComplete) {
+      endTurn();
+      setState('listening');
+      if (pendingGoAway && handle) {
+        pendingGoAway = false;
+        if (goAwayTimer) { clearTimeout(goAwayTimer); goAwayTimer = null; }
+        open(true);
+      }
+    }
   }
 
   function onClose(e) {
@@ -126,11 +194,25 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     if (resuming && ++tries > RETRIES) return fail('dropped', 'The Live call kept dropping');
     const g = ++gen, old = session;
     let ready = false; // until connect() returns, a failure comes back as its error, not as a close
+    pendingGoAway = false;
+    clearTimers();
     session = null;
     try { old?.close(); } catch {}
-    if (!resuming) setState('connecting');
+    if (resuming) {
+      if (audioOut || said || heard) endTurn();
+      emit({ type: 'reconnecting' });
+    }
     const k = val(key);
     if (!k) return fail('key', 'No Gemini key: add one on the keys card');
+    if (!resuming) setState('connecting');
+    const delayMs = resuming ? (RECONNECT_BACKOFF_MS[Math.min(tries - 1, RECONNECT_BACKOFF_MS.length - 1)] ?? 1500) : 0;
+    if (delayMs > 0) {
+      await new Promise((resolve) => {
+        retryTimer = setTimeout(() => { retryTimer = null; resolve(); }, delayMs);
+        retryTimer.unref?.();
+      });
+      if (g !== gen || stopped) return;
+    }
     try {
       const s = await (connect ?? geminiConnect(k))({
         model,
@@ -150,7 +232,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     }
   }
 
-  const send = (fn, m) => { if (session && !stopped) session[fn](m); };
+  const send = (fn, m) => {
+    if (!session || stopped) return;
+    try { session[fn](m); } catch {}
+  };
   return Object.assign(live, {
     async start() {
       if (!stopped) return;

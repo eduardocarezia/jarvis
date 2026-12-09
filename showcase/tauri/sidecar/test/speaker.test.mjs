@@ -537,6 +537,50 @@ console.log('bundled beats: passed');
   console.log('speaker localOpts tests: passed');
 }
 
+{ // Native macOS local TTS ('macos'): zero-key, 24 kHz PCM, no VoiceStudio cap, no beats, never falls back to paid TTS.
+  made.length = 0;
+  const macVoices = [], out = [], problems = [];
+  class FakeMacos {
+    constructor(o) { Object.assign(this, o); this.said = []; this.ended = false; this.aborted = false; macVoices.push(this); }
+    open() { this.opened = true; return this; }
+    say(s) { this.said.push(s); }
+    end() { this.ended = true; }
+    abort() { this.aborted = true; }
+  }
+  const sp = createSpeaker({
+    emit: (m) => out.push(m), onProblem: (p) => problems.push(p), FishVoiceImpl: FakeVoice, account: async () => ({ ok: true, credit: 5 }),
+    beatPhrases: [], bundled: () => null, MacosVoiceImpl: FakeMacos, macosAvailable: true,
+  });
+  sp.setProvider('macos');
+  assert.equal(sp.provider, 'macos');
+  assert.equal(sp.on, true, 'macOS TTS needs no key');
+  assert.deepEqual(sp.localOpts(), { early: false, cap: 0 }, 'macOS TTS has no VoiceStudio char cap');
+  sp.setMacosVoice('Luciana');
+  assert.equal(sp.macosVoice, 'Luciana');
+  const r = sp.start();
+  assert.equal(macVoices.at(-1).voice, 'Luciana');
+  assert.equal(r.beat(), false, 'no English beats in macOS TTS');
+  r.say('[warm] Olá mundo.'); r.end();
+  macVoices.at(-1).onAudio(new Uint8Array([8, 0]), 24000);
+  assert.deepEqual(out.at(-1), { kind: 'speech', id: r.id, rate: 24000, pcm: Buffer.from([8, 0]).toString('base64') });
+  macVoices.at(-1).onEnd();
+  assert.deepEqual(out.at(-1), { kind: 'speech', id: r.id, end: true, chars: 10 });
+  assert.equal(made.length, 0, 'Fish never opened');
+
+  // Key ignored on macOS; error reports without falling back to paid provider.
+  sp.setKey('fish-key');
+  const r2 = sp.start(); r2.say('Teste.'); r2.end();
+  macVoices.at(-1).onError(Object.assign(new Error('say failed'), { heard: false }));
+  assert.deepEqual(problems, [{ provider: 'macos', reason: 'error', message: 'say failed' }]);
+  assert.equal(made.length, 0, 'no paid fallback on error');
+
+  // Unavailable on non-macOS platforms: setProvider('macos') ignored.
+  const spWin = createSpeaker({ emit: () => {}, FishVoiceImpl: FakeVoice, account: async () => ({ ok: true }), beatPhrases: [], bundled: () => null, macosAvailable: false });
+  spWin.setProvider('macos');
+  assert.equal(spWin.provider, 'fish', 'macos provider ignored when macosAvailable=false');
+  console.log('speaker macos tests: passed');
+}
+
 { // The face follows the voice: a sentence with a new feeling is marked with where it starts (cues and beats counted right).
   const { sp, out } = setup({ ok: true, credit: 4.5 }, ['On it.'], () => new Map([['On it.', { rate: 44100, pcm: 'AAA=' }]]));
   sp.setKey('k'); await tick();

@@ -79,6 +79,55 @@ export async function loadLatestSession() {
   return null;
 }
 
+const SESSION_ID_RE = /^\d{8}-\d{6}-[a-z0-9]{6}$/;
+
+export function loadSession(id) {
+  const clean = String(id ?? '').trim();
+  if (!SESSION_ID_RE.test(clean)) return null;
+  const s = readJson(path.join(SESSIONS, `${clean}.json`));
+  if (s?.version === 1 && Array.isArray(s.messages) && s.kind !== 'intro') return s;
+  return null;
+}
+
+function sessionPreview(messages) {
+  for (const m of messages ?? []) {
+    if (m?.role !== 'user') continue;
+    const raw = typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content.filter((p) => p?.type === 'text').map((p) => p.text).join(' ')
+        : '';
+    const cleaned = String(raw)
+      .replace(/^\[[^\]]+\]\s*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) return cleaned.length > 90 ? `${cleaned.slice(0, 89)}…` : cleaned;
+  }
+  return '';
+}
+
+export async function listSessions(limit = 15) {
+  let names = [];
+  try { names = (await fs.readdir(SESSIONS)).filter((n) => SESSION_FILE.test(n)).sort().reverse(); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    if (out.length >= limit) break;
+    const s = readJson(path.join(SESSIONS, n));
+    if (!s || s.version !== 1 || !Array.isArray(s.messages) || s.kind === 'intro' || !s.messages.length) continue;
+    const turns = s.messages.filter((m) => m?.role === 'user').length;
+    out.push({
+      id: s.id || n.replace(/\.json$/, ''),
+      startedAt: s.startedAt ?? s.lastActiveAt ?? 0,
+      lastActiveAt: s.lastActiveAt ?? s.startedAt ?? 0,
+      turns,
+      title: sessionPreview(s.messages) || s.id,
+      provider: s.provider ?? null,
+      model: s.model ?? null,
+    });
+  }
+  return out;
+}
+
 export const saveSession = (s) => (s?.messages.length ? writeJson(path.join(SESSIONS, `${s.id}.json`), s) : Promise.resolve());
 
 /** Keeps the newest sessions. Only touches files this module names, in this folder. */

@@ -4,6 +4,10 @@
 (() => {
   const R = window.Jarvis;
   const { clamp, lerp } = R;
+  const I18N = () => window.JarvisI18n;
+  const fmtFb = (s, vars) => (!vars ? String(s ?? '') : String(s ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)));
+  const t = (key, fallback, vars) => (I18N() ? I18N().t(key, vars) : fmtFb(fallback ?? key, vars));
+  const tr = (s, vars) => (s == null ? '' : I18N() ? I18N().tr(s, vars) : fmtFb(s, vars));
 
   // ---------- dot-matrix glyphs: real font, supersampled, thresholded to two brightness levels ----------
   const CW = 6, CH = 10, SS = 4;
@@ -401,7 +405,8 @@
     const padX = (bb) => (bb.kind === 'thought' ? 13 : k.P * 3), padY = (bb) => (bb.kind === 'thought' ? 5 : k.P * 3);
     const dotsDx = (bb) => (bb.kind === 'thought' && bb.text ? DOTS_W + 10 : 0);
     // Under a question: how to answer it.
-    const HINT = 'enter to send · esc to skip', HINT_F = `400 11px ${G.MONO}`, HINT_H = 18;
+    const hintText = () => t('ov.enterEsc', 'enter to send · esc to skip');
+    const HINT_F = `400 11px ${G.MONO}`, HINT_H = 18;
     const hintH = (bb) => (bb.input && !bb.input.listen && !bb.input.choices ? HINT_H : 0);
     // A yes/no question: its buttons sit in a row under it instead of the hint.
     const CHOICE_GAP = 8, CHOICE_TOP = 12;
@@ -477,7 +482,7 @@
         for (const l of src) cols = Math.max(cols, Math.min(l.s.length + 1, MAX_COLS));
         const rows = clamp(src.length, 1, MAX_LINES);
         const meter = bb.input.listen ? (METER + 1) * k.P : 0;
-        const footW = bb.input.choices ? choicesW(bb) : hintH(bb) ? G.textW(HINT, HINT_F) : 0;
+        const footW = bb.input.choices ? choicesW(bb) : hintH(bb) ? G.textW(hintText(), HINT_F) : 0;
         return { cols, rows, maxRows: MAX_LINES, w: Math.max(cols * colW(t), footW), h: rows * CH * t + meter + footH(bb) };
       }
       const shownLines = bb.lines.filter((l) => l.start < Math.max(1, bb.shown) || l === bb.lines[0]);
@@ -657,7 +662,7 @@
         }
         ctx.restore();
       }
-      if (hintH(bb) && bb.pop.x > 0.6) G.typed(ctx, HINT, f.x + padX(bb), f.y + f.h - padY(bb) - HINT_H / 2 + 2, HINT_F, G.DIM);
+      if (hintH(bb) && bb.pop.x > 0.6) G.typed(ctx, hintText(), f.x + padX(bb), f.y + f.h - padY(bb) - HINT_H / 2 + 2, HINT_F, G.DIM);
       const ch = bb.input?.choices;
       if (ch) {
         ch.rects = [];
@@ -993,7 +998,7 @@
         ensureShown();
         const h = open('speech', '', { stream: true });
         const bb = b;
-        bb.input = { placeholder: opts.placeholder ?? 'Listening…', focused: true, caretAt: now, listen: true, level: 0, target: 0, levels: [], processing: false };
+        bb.input = { placeholder: opts.placeholder != null ? tr(opts.placeholder) : t('ov.listeningEllipsis', 'Listening…'), focused: true, caretAt: now, listen: true, level: 0, target: 0, levels: [], processing: false };
         bb.wait = 0;
         k.S('listen');
         return {
@@ -1017,9 +1022,9 @@
         ensureShown();
         const h = open('speech', '', { stream: true });
         const bb = b;
-        bb.input = { placeholder: opts.placeholder ?? '', mask: !!opts.mask, focused: true, caretAt: now, onPress: opts.onPress };
+        bb.input = { placeholder: opts.placeholder ? tr(opts.placeholder) : '', mask: !!opts.mask, focused: true, caretAt: now, onPress: opts.onPress };
         // choices: buttons instead of typing; onChoose(i) when one is clicked. Nothing is highlighted at first.
-        if (opts.choices?.length) bb.input.choices = { labels: opts.choices.map(String), sel: -1, hover: -1, down: -1, rects: [], onChoose: opts.onChoose };
+        if (opts.choices?.length) bb.input.choices = { labels: opts.choices.map((c) => tr(String(c))), sel: -1, hover: -1, down: -1, rects: [], onChoose: opts.onChoose };
         bb.wait = 0;
         return {
           // The keyboard's highlighted button (-1: none).
@@ -1047,7 +1052,7 @@
         ensureShown();
         if (tool) tool.finish(true);
         const st = {
-          name, def, variant: opts.variant ?? def.variants[0], label: opts.label ?? def.label, detail: opts.detail ?? '',
+          name, def, variant: opts.variant ?? def.variants[0], label: tr(opts.label ?? def.label), detail: opts.detail ? tr(opts.detail) : '',
           age: 0, out: 0, status: null, p: null, d: {}, seed: Math.random() * 999, closed: deferred(),
         };
         st.live = !!opts.live;

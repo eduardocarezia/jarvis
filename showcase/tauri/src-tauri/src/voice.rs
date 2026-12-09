@@ -252,10 +252,29 @@ pub(crate) fn set_esc(app: &AppHandle, label: &str, on: bool) {
 /// pass as is; and `sleep` (the Mac is going to sleep) becomes `system_sleep`.
 fn live_line(msg: &Value) -> Option<Value> {
     match msg.get("type").and_then(Value::as_str) {
-        Some("pcm") => Some(json!({ "type": "live_pcm", "data": msg.get("data") })),
+        Some("pcm") => {
+            let mut out = json!({ "type": "live_pcm", "data": msg.get("data") });
+            if let Some(vad) = msg.get("vad").and_then(Value::as_f64) {
+                out["vad"] = json!(vad);
+            }
+            if let Some(active) = msg.get("active").and_then(Value::as_f64) {
+                out["active"] = json!(active);
+            }
+            Some(out)
+        }
         Some("live_toggle") => Some(json!({ "type": "live_toggle" })),
-        // The wake word heard in Live mode with no call open: the sidecar opens one.
-        Some("live_wake") => Some(json!({ "type": "live_wake" })),
+        // The wake word (or on-device question trigger) heard in Live mode: the sidecar opens a call,
+        // forwarding any captured question text so Gemini answers immediately.
+        Some("live_wake") => {
+            let mut out = json!({ "type": "live_wake" });
+            if let Some(text) = msg.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                out["text"] = json!(text);
+            }
+            if let Some(reason) = msg.get("reason").and_then(Value::as_str) {
+                out["reason"] = json!(reason);
+            }
+            Some(out)
+        }
         Some("live_open") => Some(json!({ "type": "live_open" })),
         // That hold was a shortcut after all: the sidecar hangs up the call it opened.
         Some("live_cancel") => Some(json!({ "type": "live_cancel" })),
@@ -320,6 +339,14 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             // area: the part of the screen marked with the pen while talking (a PNG, its rect and the strokes).
             to_sidecar(app, &json!({ "type": "voice", "text": msg.get("text"), "area": msg.get("area"), "ms": msg.get("ms"), "via": msg.get("via") }));
         }
+        // Classic mode on-device question detection in standby ("Quanto é 12 + 5?").
+        Some("wake") => {
+            let mut m = json!({ "type": "wake", "text": msg.get("text") });
+            if let Some(reason) = msg.get("reason").and_then(Value::as_str) {
+                m["reason"] = json!(reason);
+            }
+            to_sidecar(app, &m);
+        }
         Some("error") => {
             let mut m = msg.clone();
             m["type"] = json!("voice_error");
@@ -349,6 +376,8 @@ mod tests {
     fn live_mic_frames_go_to_the_sidecar_as_live_pcm() {
         let msg = json!({ "type": "pcm", "data": "AQACAA==" });
         assert_eq!(live_line(&msg), Some(json!({ "type": "live_pcm", "data": "AQACAA==" })));
+        let with_vad = json!({ "type": "pcm", "data": "AQACAA==", "vad": 0.87, "active": 0.75 });
+        assert_eq!(live_line(&with_vad), Some(json!({ "type": "live_pcm", "data": "AQACAA==", "vad": 0.87, "active": 0.75 })));
     }
 
     #[test]
@@ -364,6 +393,10 @@ mod tests {
     #[test]
     fn a_live_wake_goes_to_the_sidecar() {
         assert_eq!(live_line(&json!({ "type": "live_wake" })), Some(json!({ "type": "live_wake" })));
+        assert_eq!(
+            live_line(&json!({ "type": "live_wake", "text": "Quanto é 12 + 5?", "reason": "question" })),
+            Some(json!({ "type": "live_wake", "text": "Quanto é 12 + 5?", "reason": "question" }))
+        );
     }
 
     #[test]

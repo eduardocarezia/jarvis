@@ -275,4 +275,51 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.match(errs[0].message, /403/);
 }
 
+{ // Regression: server-side VAD uses conservative daily-use settings; Half-Duplex sets NO_INTERRUPTION.
+  const { t, live } = setup({ live: { duplex: false } });
+  await live.start();
+  const vad = t.calls[0].params.config.realtimeInputConfig;
+  assert.equal(vad.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+  assert.equal(vad.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_LOW');
+  assert.equal(vad.automaticActivityDetection.silenceDurationMs, 900);
+  assert.equal(vad.activityHandling, 'NO_INTERRUPTION');
+  live.stop();
+}
+
+{ // Regression: interrupted clears heard/userTurn and returns early so old user text never concatenates onto next turn.
+  const { t, out, live } = setup();
+  await live.start();
+  const s = t.calls[0];
+  s.server({ serverContent: { inputTranscription: { text: 'Pergunta antiga' } } });
+  s.server(audio('AQID'));
+  s.server({
+    serverContent: {
+      interrupted: true,
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'STALE' } }] },
+    },
+  });
+  assert.ok(!out.some((e) => e.type === 'audio' && e.pcm === 'STALE'), 'ignores trailing audio in interrupted packet');
+  s.server({ serverContent: { inputTranscription: { text: 'Pergunta nova' } } });
+  const userCaps = out.filter((e) => e.type === 'caption' && e.who === 'user').map((e) => e.text);
+  assert.equal(userCaps.at(-1), 'Pergunta nova', 'heard was cleared on interrupted');
+  assert.equal(out.filter((e) => e.type === 'turn').length, 2, 'next user words start a new turn');
+  live.stop();
+}
+
+{ // Regression: goAway while speaking defers socket swap until turnComplete so mid-sentence speech isn't cut off.
+  const { t, out, live } = setup();
+  await live.start();
+  const old = t.calls[0];
+  old.server({ sessionResumptionUpdate: { newHandle: 'h-speak', resumable: true } });
+  old.server(audio('AQID'));
+  old.server({ goAway: { timeLeft: '10s' } });
+  await tick();
+  assert.equal(t.calls.length, 1, 'waits while speaking instead of cutting off mid-sentence');
+  old.server({ serverContent: { turnComplete: true } });
+  await tick();
+  assert.equal(t.calls.length, 2, 'reconnects cleanly right after turnComplete');
+  assert.ok(out.some((e) => e.type === 'reconnecting'), 'emits reconnecting so livebrain aborts stale tool calls');
+  live.stop();
+}
+
 console.log('live ok');

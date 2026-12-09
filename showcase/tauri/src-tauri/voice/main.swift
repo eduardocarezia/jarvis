@@ -478,22 +478,51 @@ final class AutoGain {
 // after a sentence end). Near-misses the recogniser writes count too ("Jervis", "Jarvis's", "Jar vis").
 // The name can be the user's own ("Hey Friday"); the greeting stays, so the name alone in a sentence never wakes it.
 enum WakeWord {
-    static let greetings: Set<String> = ["hey", "hi", "hay", "heya", "hiya"]
+    static let greetings: Set<String> = [
+        "hey", "hi", "hay", "heya", "hiya",
+        "ei", "oi", "ola", "fala", "opa", "eae", "eai", "alo", "ok", "okay",
+    ]
     static let defaultNames = ["jarvis"]
+    /// Phonetic near-misses Apple SpeechAnalyzer (pt-BR / en-US) frequently emits for "Jarvis".
+    /// Used only when the default name (Jarvis) is active, never when a custom wake name is chosen.
+    static let defaultAliases: Set<String> = [
+        "jarvis", "jarves", "jarbas", "javes", "jalvis", "jervis",
+        "gervis", "charvis", "jarv", "jarviss", "javis", "jarvas",
+        "jarvez", "jarvisse", "jarvi",
+    ]
+    /// Two-token splits preceded by a greeting (e.g. "Oi já vis", "Ei já viu", "Hey Jar vis").
+    static let defaultSplitPairs: Set<String> = [
+        "jar|vis", "ja|vis", "ja|viu", "jar|ves", "jar|bas", "ja|ves", "ger|vis", "char|vis",
+    ]
     // Set and read on the main thread.
     private(set) static var names = defaultNames
     /// The chosen name as a word for the recogniser's hints ("Friday"); nil for the default, Jarvis.
     private(set) static var custom: String?
-    static var hints: [String] { ["Jarvis", "JARVIS"] + (custom.map { [$0] } ?? []) }
+    static var hints: [String] {
+        var out = ["Jarvis", "JARVIS", "Hey Jarvis", "Ei Jarvis", "Oi Jarvis", "Olá Jarvis", "Fala Jarvis", "Ok Jarvis", "Opa Jarvis", "Alô Jarvis"]
+        if let custom {
+            out += [custom, "Hey \(custom)", "Ei \(custom)", "Oi \(custom)", "Olá \(custom)", "Fala \(custom)", "Ok \(custom)"]
+        }
+        return out
+    }
+
+    /// Lowercases, strips diacritics/accents ("Olá" -> "ola", "Alô" -> "alo", "Járvis" -> "jarvis")
+    /// and removes apostrophes ("Jarvis's" -> "jarviss") for accent-insensitive matching.
+    static func normalize(_ raw: String) -> String {
+        raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+            .filter { $0 != "'" && $0 != "\u{2019}" }
+    }
 
     /// Sets the name after the greeting; nil, "" or Jarvis goes back to Jarvis. Letters only, 4 to 20 of them;
     /// anything else is refused (returns false) and the name stays as it was.
     @discardableResult static func setName(_ raw: String?) -> Bool {
-        let w = (raw ?? "").lowercased().filter { $0.isLetter }
+        let letters = (raw ?? "").filter { $0.isLetter }
+        let w = normalize(letters).filter { $0.isLetter }
         if w.isEmpty || defaultNames.contains(w) { names = defaultNames; custom = nil; return true }
         guard w.count >= 4, w.count <= 20 else { return false }
         names = [w]
-        custom = w.prefix(1).uppercased() + w.dropFirst()
+        custom = letters.prefix(1).uppercased() + letters.dropFirst().lowercased()
         return true
     }
 
@@ -531,16 +560,27 @@ enum WakeWord {
         for (i, w) in words.enumerated() where greetings.contains(w.word) && i + 1 < words.count {
             let before = text[(i == 0 ? text.startIndex : words[i - 1].range.upperBound) ..< w.range.lowerBound]
             // Up to two stray words may come first ("um", "okay", a cough heard as "the"); live text rarely has a full stop.
-            let atStart = i <= 2 || before.contains(where: { ".?!".contains($0) })
+            let atStart = i <= 2 || before.contains(where: { ".?!\n".contains($0) })
             // Only spaces or a comma between greeting and name ("Hey, Jarvis").
             guard text[w.range.upperBound ..< words[i + 1].range.lowerBound].allSatisfy({ $0 == " " || $0 == "," }) else { continue }
-            var candidates = [(words[i + 1].word, words[i + 1].range.upperBound, allowedEdits)]
-            // Split in two ("Jar vis"): joined, it must be a closer match.
-            if i + 2 < words.count { candidates.append((words[i + 1].word + words[i + 2].word, words[i + 2].range.upperBound, allowedEdits - 1)) }
-            for (name, end, allowed) in candidates {
+            let w1 = words[i + 1]
+            let singleExact = custom == nil && defaultAliases.contains(w1.word)
+            var candidates: [(word: String, end: String.Index, allowed: Int, forceMatch: Bool)] = [
+                (w1.word, w1.range.upperBound, allowedEdits, singleExact),
+            ]
+            // Split in two ("Jar vis", "já vis", "já viu"): no sentence break between the two halves.
+            if i + 2 < words.count {
+                let w2 = words[i + 2]
+                let between = text[w1.range.upperBound ..< w2.range.lowerBound]
+                if !between.contains(where: { ".?!".contains($0) }) {
+                    let splitExact = custom == nil && defaultSplitPairs.contains("\(w1.word)|\(w2.word)")
+                    candidates.append((w1.word + w2.word, w2.range.upperBound, allowedEdits - 1, splitExact))
+                }
+            }
+            for (name, end, allowed, forceMatch) in candidates {
                 let d = distance(name)
                 closest = min(closest ?? d, d)
-                if d <= allowed && plausible(name) {
+                if forceMatch || (d <= allowed && plausible(name)) {
                     guard atStart else { late = true; continue }
                     let rest = text[end...].drop(while: { !$0.isLetter && !$0.isNumber })
                     return (String(rest).trimmingCharacters(in: .whitespacesAndNewlines), d, nil)
@@ -554,7 +594,8 @@ enum WakeWord {
         return (nil, closest, nil)
     }
 
-    /// Lowercased words without apostrophes ("Jarvis's" -> "jarviss"), with where each sits in the text.
+    /// Lowercased, accent-folded words without apostrophes ("Olá" -> "ola", "Jarvis's" -> "jarviss"),
+    /// with where each sits in the original text.
     static func tokens(_ text: String) -> [(word: String, range: Range<String.Index>)] {
         var out: [(word: String, range: Range<String.Index>)] = []
         var start: String.Index?
@@ -564,7 +605,7 @@ enum WakeWord {
             let inWord = c.map { $0.isLetter || $0.isNumber || (($0 == "'" || $0 == "\u{2019}") && start != nil) } ?? false
             if inWord { if start == nil { start = i } }
             else if let s = start {
-                let w = text[s ..< i].lowercased().filter { $0 != "'" && $0 != "\u{2019}" }
+                let w = normalize(String(text[s ..< i]))
                 if !w.isEmpty { out.append((w, s ..< i)) }
                 start = nil
             }
@@ -586,6 +627,83 @@ enum WakeWord {
             swap(&prev, &cur)
         }
         return prev[b.count]
+    }
+}
+
+/// On-device natural question detection in standby ($0 Gemini Live cost): catches rising-intonation
+/// questions ("Quanto é 12 + 5?", "Você viu isso?") and clear PT-BR / EN interrogative starters
+/// after a short end-of-utterance pause so Jarvis wakes automatically without requiring "Oi Jarvis".
+enum QuestionTrigger {
+    static let trivialInterjections: Set<String> = [
+        "oi", "ha", "que", "what", "huh", "hm", "hmm", "hein", "ahn", "ue", "ei", "ola", "alo", "opa", "ok", "okay",
+    ]
+    static let twoWordFillers: Set<String> = [
+        "pera ai", "uma duvida",
+    ]
+    static let singleWordFillers: Set<String> = [
+        "ah", "eh", "e", "entao", "ei", "oi", "ola", "po", "pera",
+        "fala", "ouve", "escuta", "so", "uh", "um", "hey", "well",
+    ]
+    static let excludedPrefixes: [String] = [
+        "como eu disse", "como falei", "como eu falei", "como voce viu", "como a gente", "como assim",
+    ]
+    static let interrogativePrefixes: [String] = [
+        // PT-BR
+        "quanto e", "quanto custa", "quanto da", "quanto fica", "quanto vale",
+        "que horas", "que dia", "que ano", "que mes", "que tempo",
+        "qual e", "qual o", "qual a", "quais sao",
+        "quem e", "quem foi", "onde fica", "onde esta",
+        "como funciona", "como faco", "como fazer", "como eu", "como e",
+        "por que", "o que", "sera que",
+        "voce sabe", "voce conhece", "voce pode", "voce consegue",
+        "pode me", "consegue me", "sabe me",
+        "me explica", "me diz", "me fala", "me conta", "me ajuda",
+        "tem como", "da pra",
+        // EN
+        "what is", "whats", "what s", "how much", "how many", "how do", "how does",
+        "who is", "where is", "why is", "when is",
+        "can you", "could you", "do you know", "tell me",
+    ]
+    static let singleWordStarters: Set<String> = [
+        // PT-BR
+        "qual", "quais", "quanto", "quantos", "quantas", "quando",
+        "quem", "onde", "aonde", "cade", "como", "porque",
+        // EN
+        "what", "which", "who", "where", "when", "why", "how",
+    ]
+
+    static func match(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 8 else { return false }
+        let words = WakeWord.tokens(trimmed).map(\.word)
+        guard words.count >= 2 else { return false }
+        let nonTrivial = words.filter { !trivialInterjections.contains($0) }
+        if nonTrivial.isEmpty { return false }
+        if trimmed.hasSuffix("?") && nonTrivial.count >= 2 { return true }
+
+        // Strip up to 2 optional leading conversational fillers ("ah", "então", "pera aí", ...).
+        var rem = words
+        for _ in 0 ..< 2 {
+            if rem.count >= 2 && twoWordFillers.contains(rem[0] + " " + rem[1]) {
+                rem.removeFirst(2)
+            } else if let first = rem.first, singleWordFillers.contains(first) {
+                rem.removeFirst(1)
+            } else {
+                break
+            }
+        }
+        guard rem.count >= 2 else { return false }
+        let joined = rem.joined(separator: " ")
+        if excludedPrefixes.contains(where: { joined == $0 || joined.hasPrefix($0 + " ") }) {
+            return false
+        }
+        if interrogativePrefixes.contains(where: { joined == $0 || joined.hasPrefix($0 + " ") }) {
+            return true
+        }
+        if rem.count >= 3, trimmed.count >= 10, let first = rem.first, singleWordStarters.contains(first) {
+            return true
+        }
+        return false
     }
 }
 
@@ -617,12 +735,27 @@ final class Voice {
     private var configObserver: NSObjectProtocol?
     // Wake word: on in settings; held off while Jarvis answers and speaks; resting just after a take.
     private var wakeOn = false
+    private var wakeQuestionOn = true
     var wakeHold = false {
-        didSet { if wakeOn && wakeHold != oldValue { wakeLog(wakeHold ? "paused while Jarvis answers" : "resumed") } }
+        didSet {
+            guard wakeHold != oldValue else { return }
+            if wakeHold {
+                if Self.closesAudioOnWakeHold(liveMode: liveMode) {
+                    if phase == .wake { stopWake(closeAudio: true) }
+                    else { stopAudio(close: true) }
+                }
+            } else {
+                // Call or reply finished: clear stale backoff so standby wake listening resumes promptly.
+                wakeDrops = 0
+                wakeRetryAt = 0
+            }
+            if wakeOn { wakeLog(wakeHold ? (liveMode ? "paused for Live (mic released)" : "paused while Jarvis answers") : "resumed") }
+        }
     }
     private var wakeLoud = 0.0, wakeLevelAt = 0.0 // seconds loud enough to be speech in this wake window
     private var wakeCooldownUntil = 0.0, wakeRetryAt = 0.0, wakeAt = 0.0
     private var wakeStartedAt = 0.0, wakeDrops = 0 // wake listening that keeps stopping soon after it starts (backOffWake)
+    private var liveWakePending = false, liveWakeMatchedAt = 0.0, liveWakeRest = ""
     private var engineRestarted = false // this engine was restarted once after a device change
     // The mic the open engine listens on (nil: the default input). With the wake word on, the engine stays open between
     // takes: closing and reopening it reconfigures the audio devices, which briefly drops what's playing.
@@ -636,15 +769,24 @@ final class Voice {
     // Whether SpeechAnalyzer has speechLang (macOS 26+); nil until checked. Only read while speechLang is explicit.
     private var langOnAnalyzer: Bool?
 
-    /// Which recogniser a take uses. Wake listening always takes the automatic choice, as before. An explicit speech
-    /// language goes to SpeechAnalyzer when it has it, else to SFSpeechRecognizer with that exact locale. The automatic
-    /// choice has a nil locale, which keeps each recogniser's own default.
+    /// Which recogniser a take (or wake listener) uses. An explicit speech language goes to SpeechAnalyzer when it has
+    /// it (always on-device, so safe for wake too), else to SFSpeechRecognizer (on-device only for wake).
     func takeEngine() -> (analyzer: Bool, locale: Locale?) {
         let automatic = (analyzer: useAnalyzer, locale: nil as Locale?)
-        guard phase != .wake, speechLang != "auto" else { return automatic }
+        guard speechLang != "auto" else { return automatic }
         if langOnAnalyzer == true { return (true, Locale(identifier: speechLang)) }
-        if langOnAnalyzer == false, let loc = legacyLocale(for: speechLang) { return (false, loc) }
+        if langOnAnalyzer == false, let loc = legacyLocale(for: speechLang) {
+            if phase != .wake || SFSpeechRecognizer(locale: loc)?.supportsOnDeviceRecognition == true {
+                return (false, loc)
+            }
+        }
         return automatic
+    }
+
+    func setWakeQuestion(_ on: Bool) {
+        guard on != wakeQuestionOn else { return }
+        wakeQuestionOn = on
+        log("wake question detection \(on ? "on" : "off")")
     }
 
     /// {"cmd":"lang"}: sets the speech language ("auto" or "" = the Mac's own languages) and tells the app which engine has it.
@@ -693,6 +835,7 @@ final class Voice {
         }
         log("speech language \(id): \(engine)")
         emit(["type": "lang", "id": id, "engine": engine, "online": online])
+        if phase == .wake { recycleWake(uptime()) }
     }
 
     init() {
@@ -765,7 +908,11 @@ final class Voice {
     private static let wordsEnd = 2.5 // hands-free: no new words for this long ends it, even with background sound
     private static let maxSession = 60.0
     private static let wakeRecycle = 30.0 // a fresh wake recogniser this often, so memory stays bounded
-    private static let wakePause = 1.2 // words stopped this long without the phrase: start fresh for the next thing said
+    private static let wakePause = 1.35 // words stopped this long without the phrase: start fresh for the next thing said
+    private static let wakePauseHard = 2.0 // recycle even if steady room sound kept voiceAt moving
+    private static let questionSilence = 0.75 // pause after a spoken question before firing on-device question wake (600ms before wakePause)
+    private static let liveWakeTailSilence = 0.55 // brief tail wait after "Oi Jarvis" in Live to capture a full question
+    private static let liveWakeTailMax = 4.0 // hard cap on tail capture after wake phrase in Live
     private static let wakeCooldown = 2.0
 
     var engineName: String { useAnalyzer ? "speechanalyzer" : "sfspeech" }
@@ -812,6 +959,10 @@ final class Voice {
         if !on { setLiveCapture(false) }
         liveMode = on
         if on { stopAudio(close: true) }
+        // Let standby wake listening resume immediately on the next tick instead of waiting on an old retry timer.
+        wakeDrops = 0
+        wakeRetryAt = 0
+        wakeCooldownUntil = 0
         log("live mode \(on ? "on" : "off")")
     }
 
@@ -819,9 +970,15 @@ final class Voice {
 
     func setLiveCapture(_ on: Bool) {
         liveWanted = on
-        if !on { return liveMic.stop() }
+        if !on {
+            liveMic.stop()
+            wakeDrops = 0
+            wakeRetryAt = 0
+            return
+        }
         guard liveMode else { return log("live capture refused: not in live mode") }
         if phase == .wake { stopWake() }
+        stopAudio(close: true)
         switch LiveMic.access(AVCaptureDevice.authorizationStatus(for: .audio)) {
         case .open: openLiveMic()
         case .refused: emit(["type": "error", "code": "live_mic", "reason": "permission"])
@@ -906,8 +1063,20 @@ final class Voice {
             else if wakeAllowed(now) { startWake(now) }
         case .wake:
             if let c = started { stopWake(); arm(now, highlight: c == .highlight); return }
-            if !wakeOn || wakeHold { stopWake(); return } // while Jarvis answers, the mic stays open but unheard
-            let paused = !wakeText.isEmpty && now - heardAt > Self.wakePause && now - voiceAt > Self.wakePause / 2
+            if !wakeOn || wakeHold { stopWake(closeAudio: !wakeOn || liveMode); return } // Classic keeps wake mic warm; Live releases CoreAudio for agy
+            if liveWakePending {
+                let tailDone = liveWakeRest.hasSuffix("?") || liveWakeRest.hasSuffix(".") || liveWakeRest.hasSuffix("!")
+                if tailDone || now - heardAt >= Self.liveWakeTailSilence || now - liveWakeMatchedAt >= Self.liveWakeTailMax {
+                    fireLiveWake(now, text: liveWakeRest, reason: "wake")
+                }
+                return
+            }
+            let questionReady = wakeQuestionOn && !wakeText.isEmpty && (now - heardAt >= Self.questionSilence) && (now - voiceAt >= 0.35 || now - heardAt >= 1.1)
+            if questionReady && QuestionTrigger.match(wakeText) {
+                fireQuestionWake(now, text: wakeText)
+                return
+            }
+            let paused = !wakeText.isEmpty && ((now - heardAt > Self.wakePause && now - voiceAt > Self.wakePause / 2) || (now - heardAt > Self.wakePauseHard))
             // The 30 s refresh waits for a quiet moment, so it can't split "Hey" from "Jarvis".
             let quiet = now - voiceAt > Self.wakePause / 2 && now - heardAt > Self.wakePause
             if paused || (now - wakeAt > Self.wakeRecycle && quiet) || now - wakeAt > Self.wakeRecycle * 2 { recycleWake(now) }
@@ -1135,10 +1304,11 @@ final class Voice {
         wakeStartedAt = now
         phase = .wake
         best = ""; wakeText = ""; wakeMiss = nil; woke = false; wakeLoud = 0
+        liveWakePending = false; liveWakeMatchedAt = 0; liveWakeRest = ""
         wakeAt = now; heardAt = now; voiceAt = now
         let device = InputDevice.forListening()
         startAudio(device: device)
-        if phase == .wake { wakeLog("listening\(device == nil ? "" : InputDevice.picked() != nil ? " on the picked mic" : " on the built-in mic (the default input is Bluetooth)")") }
+        if phase == .wake { wakeLog("listening\(device == nil ? "" : InputDevice.picked() != nil ? " on the picked mic" : " on the built-in mic (the default input is Bluetooth)") (live=\(liveMode), question=\(wakeQuestionOn))") }
     }
 
     /// Another mic was picked: wake listening, or a mic kept open between takes, starts again on it next time.
@@ -1156,44 +1326,113 @@ final class Voice {
         if wakeDrops > 1 { wakeLog("stopped again soon after starting: next try in \(Int(wait)) s") }
     }
 
-    private func stopWake() {
+    private func stopWake(closeAudio: Bool = false) {
         guard phase == .wake else { return }
         logNearMiss()
-        stopAudio()
+        stopAudio(close: closeAudio)
         rec?.cancel(); rec = nil
         phase = .idle
         best = ""; wakeText = ""
+        liveWakePending = false; liveWakeMatchedAt = 0; liveWakeRest = ""
     }
 
     // A fresh recogniser on the open mic: after a pause with no phrase (so it must start what's said next), or every 30 s.
     private func recycleWake(_ now: Double) {
+        if liveWakePending {
+            fireLiveWake(now, text: liveWakeRest, reason: "wake")
+            return
+        }
+        if wakeQuestionOn && !wakeText.isEmpty && QuestionTrigger.match(wakeText) {
+            fireQuestionWake(now, text: wakeText)
+            return
+        }
         logNearMiss()
         feed.set(nil)
         rec?.cancel(); rec = nil
         guard let r = makeRecognizer() else { stopWake(); wakeRetryAt = now + 30; return }
         rec = r; feed.set(r)
         wakeAt = now; heardAt = now; wakeText = ""
+        liveWakePending = false; liveWakeMatchedAt = 0; liveWakeRest = ""
     }
 
-    // Only how close it came, never what was said.
+    // Only how close it came (plus short wake tokens on near-misses / debug), never full private speech by default.
     private func logNearMiss() {
-        // How a window ended, never what was said: a near try, other words, or sound the recogniser made no words of.
-        if let m = wakeMiss { wakeLog("missed (\(m))") }
-        else if !wakeText.isEmpty { wakeLog("heard \(WakeWord.tokens(wakeText).count) words, not the phrase") }
-        else if wakeLoud >= 0.5 { wakeLog("heard sound for \(String(format: "%.1f", wakeLoud)) s, but no words came back") }
+        let debugTokens = ProcessInfo.processInfo.environment["JARVIS_VOICE_DEBUG"] == "1"
+        if let m = wakeMiss {
+            let preview = WakeWord.tokens(wakeText).prefix(5).map(\.word).joined(separator: " ")
+            wakeLog("missed (\(m), tokens=\"\(preview)\")")
+        } else if !wakeText.isEmpty {
+            let toks = WakeWord.tokens(wakeText)
+            if debugTokens {
+                wakeLog("heard \(toks.count) words, not the phrase (tokens=\"\(toks.prefix(8).map(\.word).joined(separator: " "))\")")
+            } else {
+                wakeLog("heard \(toks.count) words, not the phrase")
+            }
+        } else if wakeLoud >= 0.5 {
+            wakeLog("heard sound for \(String(format: "%.1f", wakeLoud)) s, but no words came back")
+        }
         wakeMiss = nil; wakeLoud = 0
+    }
+
+    private func fireLiveWake(_ now: Double, text: String, reason: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        wakeLog("emitting live_wake (reason=\(reason), hasText=\(!cleaned.isEmpty), words=\(WakeWord.tokens(cleaned).count))")
+        wakeText = ""
+        wakeMiss = nil
+        liveWakePending = false; liveWakeMatchedAt = 0; liveWakeRest = ""
+        stopWake()
+        stopAudio(close: true)
+        wakeCooldownUntil = now + Self.wakeCooldown
+        var payload: [String: Any] = ["type": "live_wake", "reason": reason]
+        if !cleaned.isEmpty { payload["text"] = cleaned }
+        emit(payload)
+    }
+
+    private func fireQuestionWake(_ now: Double, text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let words = WakeWord.tokens(cleaned)
+        wakeLog("question detected (live=\(liveMode), qmark=\(cleaned.hasSuffix("?")), words=\(words.count), lead=\"\(words.prefix(3).map(\.word).joined(separator: " "))\")")
+        if liveMode {
+            fireLiveWake(now, text: cleaned, reason: "question")
+            return
+        }
+        wakeText = ""
+        wakeMiss = nil
+        stopWake()
+        wakeCooldownUntil = now + Self.wakeCooldown
+        emit(["type": "wake", "text": cleaned, "reason": "question"])
     }
 
     private func heardWhileWaiting(_ text: String) {
         guard text != wakeText else { return }
         let now = uptime()
         wakeText = text; heardAt = now
+        if liveWakePending {
+            liveWakeRest = (WakeWord.match(text) ?? WakeWord.dropping(wakeWords, from: text)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !liveWakeRest.isEmpty && (liveWakeRest.hasSuffix("?") || liveWakeRest.hasSuffix(".") || liveWakeRest.hasSuffix("!")) {
+                fireLiveWake(now, text: liveWakeRest, reason: "wake")
+            }
+            return
+        }
         let (rest, d, miss) = WakeWord.scan(text)
         guard let rest else { if let miss { wakeMiss = miss }; return }
-        wakeLog("heard the phrase (distance \(d ?? 0))")
+        let preview = WakeWord.tokens(text).prefix(4).map(\.word).joined(separator: " ")
+        wakeLog("heard the phrase (distance \(d ?? 0), live=\(liveMode), tokens=\"\(preview)\")")
         wakeMiss = nil
-        // Live mode: no take; the app opens a call (as a tap would), and the call's mic takes over.
-        if liveMode { stopWake(); wakeCooldownUntil = now + Self.wakeCooldown; emit(["type": "live_wake"]); return }
+        // Live mode: no take; capture any immediate question after "Oi Jarvis, ..." then emit live_wake.
+        if liveMode {
+            let trimmedRest = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRest.isEmpty && (trimmedRest.hasSuffix("?") || trimmedRest.hasSuffix(".") || trimmedRest.hasSuffix("!")) {
+                fireLiveWake(now, text: trimmedRest, reason: "wake")
+                return
+            }
+            liveWakePending = true
+            liveWakeMatchedAt = now
+            liveWakeRest = trimmedRest
+            wakeWords = max(0, WakeWord.tokens(text).count - WakeWord.tokens(trimmedRest).count)
+            return
+        }
         // Same mic, same recogniser: what follows the phrase is already the start of the take.
         woke = true
         wakeWords = max(0, WakeWord.tokens(text).count - WakeWord.tokens(rest).count)
@@ -1270,7 +1509,12 @@ final class Voice {
         }
         guard let r = makeRecognizer() else { return fail("unavailable", [:]) }
         let gain = autoGain, feed = feed
-        let ingest = { [weak self] (buffer: AVAudioPCMBuffer) in
+        // Optional RNNoise denoising for Classic dictation & Wake Word: slightly gentler VAD threshold scale
+        // and longer hangover (350 ms) so soft speech onsets/endings stay natural while fans/clicks drop out.
+        let denoiser = RNNoiseFilter(gateEnabled: true, hangoverFrames: 35, releaseRampFrames: 12, thresholdScale: 0.55, followSharedConfig: true)
+        let ingest = { [weak self] (rawBuffer: AVAudioPCMBuffer) in
+            let (maybeClean, _) = denoiser.processBuffer(rawBuffer)
+            guard let buffer = maybeClean else { return }
             guard let samples = buffer.floatChannelData?[0] else { feed.append(buffer); return }
             let n = Int(buffer.frameLength)
             var sum: Float = 0
@@ -1278,7 +1522,7 @@ final class Voice {
             let rms = sqrt(sum / Float(max(n, 1)))
             gain.apply(buffer, rms: rms)
             feed.append(buffer)
-            // Level and pause detection use the mic's own level, so boosted room noise can't hold a session open.
+            // Level and pause detection use the denoised mic level before auto-gain, so room noise can't hold a session open.
             let level = min(1, max(0, (Double(20 * log10(max(rms, 1e-7))) + 55) / 40))
             DispatchQueue.main.async { self?.onLevel(level) }
         }
@@ -1344,18 +1588,38 @@ final class Voice {
         }
     }
 
-    /// With the wake word on, a running engine on the wake word's own mic stays open with its sound going nowhere (see
-    /// engineDevice), unless close. Any other mic closes: an open Bluetooth mic would keep the headset at call quality.
+    /// Whether entering wakeHold must tear down AVAudioEngine immediately.
+    /// In Live mode, `agy` (or LiveMic) needs exclusive CoreAudio access during Live calls & voice previews;
+    /// in Classic mode, keeping the wake engine warm avoids interrupting spoken playback.
+    static func closesAudioOnWakeHold(liveMode: Bool) -> Bool { liveMode }
+
+    /// Whether stopAudio should tear down AVAudioEngine instead of keeping the wake mic warm.
+    /// `close == true` ALWAYS tears down the engine (even while `wakeOn == true`); Live mode under
+    /// `wakeHold` or `liveWanted` also forces teardown so CoreAudio has zero concurrent wake client.
+    static func shouldCloseAudio(close: Bool, wakeOn: Bool, liveMode: Bool, wakeHold: Bool, liveWanted: Bool, sameWakeDevice: Bool, engineRunning: Bool, liveTest: Bool) -> Bool {
+        if close || !wakeOn || (liveMode && (wakeHold || liveWanted)) || liveTest || !engineRunning || !sameWakeDevice { return true }
+        return false
+    }
+
+    /// With the wake word on in Classic mode, a running engine on the wake word's own mic stays open with its sound
+    /// going nowhere (see engineDevice), unless close. In Live mode under wakeHold/liveCapture, or when close == true,
+    /// the engine is torn down completely so macOS CoreAudio has zero lingering recording clients.
     private func stopAudio(close: Bool = false) {
         OutputMute.end()
         feed.set(nil)
-        if !close, wakeOn, LiveTest.url == nil, let eng = engine, eng.isRunning, engineDevice == InputDevice.forListening() { return }
+        let running = engine?.isRunning == true
+        let sameDevice = engineDevice == InputDevice.forListening()
+        if !Self.shouldCloseAudio(close: close, wakeOn: wakeOn, liveMode: liveMode, wakeHold: wakeHold, liveWanted: liveWanted, sameWakeDevice: sameDevice, engineRunning: running, liveTest: LiveTest.url != nil) {
+            return
+        }
         LiveTest.sink = nil
         if let o = configObserver { NotificationCenter.default.removeObserver(o); configObserver = nil }
         guard let eng = engine else { return }
         eng.inputNode.removeTap(onBus: 0)
         eng.stop()
         engine = nil
+        engineDevice = nil
+        engineRestarted = false
     }
 
     private func onLevel(_ v: Double) {
@@ -1418,8 +1682,11 @@ func permStatus() -> [String: Any] {
     ]
 }
 let args = CommandLine.arguments
+var ranTest = false
+var totalTestFailures = 0
 // --test-gain checks the quiet-mic boost with made-up levels; exits 1 on a failure.
 if args.contains("--test-gain") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     func run(_ g: AutoGain, _ rms: Float, _ n: Int) { for _ in 0 ..< n { _ = g.next(rms) } }
@@ -1439,10 +1706,11 @@ if args.contains("--test-gain") {
     for c in 0 ..< 2 { for i in 0 ..< 4 { buf.floatChannelData![c][i] = 0.5 } }
     g = AutoGain(); run(g, 0.0003, 50); run(g, 0.003, 50); g.apply(buf, rms: 0.003)
     check("boost applies to every channel and never clips", (0 ..< 2).allSatisfy { c in buf.floatChannelData![c][3] == 1 })
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
 }
-// --test-wake checks the wake phrase matcher on transcripts the recogniser could write; exits 1 on a failure.
+// --test-wake checks the wake phrase matcher and on-device QuestionTrigger; exits 1 on a failure.
 if args.contains("--test-wake") {
+    ranTest = true
     var bad = 0
     func check(_ text: String, _ want: String?) {
         let got = WakeWord.match(text)
@@ -1476,6 +1744,43 @@ if args.contains("--test-wake") {
     check("Hey", nil)
     check("Hey. Jarvis", nil)
     check("", nil)
+    // Brazilian Portuguese wake greetings (with and without diacritics).
+    check("Ei Jarvis", "")
+    check("Ei Jarvis, abre o Safari.", "abre o Safari.")
+    check("Oi Jarvis", "")
+    check("Oi, Jarvis, que horas são?", "que horas são?")
+    check("Olá Jarvis", "")
+    check("Olá Jarvis, tudo bem?", "tudo bem?")
+    check("OLÁ JARVIS! O que tem na tela?", "O que tem na tela?")
+    check("Ola Jarvis, abre o navegador", "abre o navegador")
+    check("Ola\u{0301} Jarvis, teste", "teste")
+    check("Fala Jarvis", "")
+    check("Fala, Jarvis, me ajuda aqui", "me ajuda aqui")
+    check("Opa Jarvis", "")
+    check("Eae Jarvis", "")
+    check("Alô Jarvis", "")
+    check("Alo Jarvis, abre as notas", "abre as notas")
+    check("Ei Járvis, abre o Mail", "abre o Mail")
+    // PT-BR phonetic near-misses and 2-token splits emitted by SpeechAnalyzer (pt_BR).
+    check("Olá Jarbas", "")
+    check("Oi Jarbas, que horas são?", "que horas são?")
+    check("Ei Jarves, abre o navegador", "abre o navegador")
+    check("Oi Javes", "")
+    check("Oi Jalvis, tudo bem?", "tudo bem?")
+    check("Oi Gervis", "")
+    check("Ei Charvis, me ajuda", "me ajuda")
+    check("Fala Jarv", "")
+    check("Ok Jarvis, abre o Safari", "abre o Safari")
+    check("Okay Jarvis", "")
+    check("Oi já vis, tudo bem?", "tudo bem?")
+    check("Ei já viu, abre o Chrome", "abre o Chrome")
+    check("Então eu disse oi Jarvis", nil)
+    check("Ei, tudo bem", nil)
+    for h in ["Hey Jarvis", "Ei Jarvis", "Oi Jarvis", "Olá Jarvis"] {
+        let ok = WakeWord.hints.contains(h)
+        print("\(ok ? "ok" : "FAIL") hints contains \"\(h)\"")
+        if !ok { bad += 1 }
+    }
     // A later reading of the take that no longer matches the phrase: its words still come off.
     func dropped(_ n: Int, _ text: String, _ want: String) { let got = WakeWord.dropping(n, from: text); print("\(got == want ? "ok" : "FAIL") drop \(n) \"\(text)\" -> \"\(got)\""); if got != want { bad += 1 } }
     dropped(2, "Hey Jervis, what time is it?", "what time is it?")
@@ -1504,10 +1809,63 @@ if args.contains("--test-wake") {
     named(true, "")
     check("Hey Jarvis, open Mail", "open Mail")
     check("Hey Friday", nil)
-    exit(bad == 0 ? 0 : 1)
+    // On-device natural question detection (intonation '?' + PT-BR/EN interrogatives).
+    func question(_ text: String, _ want: Bool) {
+        let got = QuestionTrigger.match(text)
+        print("\(got == want ? "ok" : "FAIL") question \"\(text)\" -> \(got)")
+        if got != want { bad += 1 }
+    }
+    question("Quanto é 12 + 5?", true)
+    question("Você viu isso?", true)
+    question("Quanto é 12 mais 5", true)
+    question("Que horas são agora", true)
+    question("que horas são", true)
+    question("Qual é a capital do Brasil", true)
+    question("qual capital do brasil", true)
+    question("Qual a capital do Brasil", true)
+    question("ah qual capital do brasil", true)
+    question("então quanto é 12 mais 5", true)
+    question("quem descobriu o brasil", true)
+    question("onde fica tóquio", true)
+    question("me explica como funciona rnnoise", true)
+    question("você sabe o preço do dólar", true)
+    question("Como funciona o RNNoise", true)
+    question("Me explica isso direito", true)
+    question("What is the weather today?", true)
+    question("what is the capital of Brazil", true)
+    question("How much is twelve plus five", true)
+    question("oi", false)
+    question("oi?", false)
+    question("Oi?", false)
+    question("Hã?", false)
+    question("Que?", false)
+    question("What?", false)
+    question("Huh?", false)
+    question("Oi, hã?", false)
+    question("tudo bem hoje", false)
+    question("Tudo bem hoje", false)
+    question("qual foi", false)
+    question("como assim", false)
+    question("como eu disse antes", false)
+    question("estou trabalhando aqui agora", false)
+    question("ok beleza valeu", false)
+    question("Eu acho que sim", false)
+    question("Bom dia pessoal", false)
+    // Live mode wakeHold & stopAudio(close: true) mic teardown invariants.
+    func wakeCheck(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
+    wakeCheck("Live mode wakeHold closes AVAudioEngine", Voice.closesAudioOnWakeHold(liveMode: true))
+    wakeCheck("Classic mode wakeHold keeps wake AVAudioEngine warm", !Voice.closesAudioOnWakeHold(liveMode: false))
+    wakeCheck("stopAudio(close: true) always tears down engine even when wakeOn is true", Voice.shouldCloseAudio(close: true, wakeOn: true, liveMode: false, wakeHold: false, liveWanted: false, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    wakeCheck("Live mode + wakeHold always tears down engine", Voice.shouldCloseAudio(close: false, wakeOn: true, liveMode: true, wakeHold: true, liveWanted: false, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    wakeCheck("Live mode + liveWanted always tears down engine", Voice.shouldCloseAudio(close: false, wakeOn: true, liveMode: true, wakeHold: false, liveWanted: true, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    wakeCheck("Classic mode + wakeHold keeps engine open on wake device", !Voice.shouldCloseAudio(close: false, wakeOn: true, liveMode: false, wakeHold: true, liveWanted: false, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    wakeCheck("Classic mode idle between takes keeps engine open on wake device", !Voice.shouldCloseAudio(close: false, wakeOn: true, liveMode: false, wakeHold: false, liveWanted: false, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    wakeCheck("wakeOff tears down engine", Voice.shouldCloseAudio(close: false, wakeOn: false, liveMode: false, wakeHold: false, liveWanted: false, sameWakeDevice: true, engineRunning: true, liveTest: false))
+    totalTestFailures += bad
 }
 // --test-snap checks which drawn paths count as a circled area; exits 1 on a failure.
 if args.contains("--test-snap") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     func arc(_ cx: CGFloat, _ cy: CGFloat, _ r: CGFloat, turns: CGFloat, steps: Int = 80) -> [CGPoint] {
@@ -1553,10 +1911,11 @@ if args.contains("--test-snap") {
     let snappedAtRelease = v.end()
     check("a nearly closed loop snaps shut at the release", snappedAtRelease)
     check("the loop snapped at the release is the one sent", Ink.toSend([v.strokes]).map { $0.loop === v.strokes.last } == true && v.strokes.filter(\.closed).count == 2)
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
 }
 // --test-chord checks when the talk chord counts as part of a shortcut, with made-up key states; exits 1 on a failure.
 if args.contains("--test-chord") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     check("the chord alone is a talk", !Voice.isShortcut(extra: false, heldAtArm: [], now: []))
@@ -1598,11 +1957,12 @@ if args.contains("--test-chord") {
     // The mic waits for a highlight to be clearly a hold, so ⌃⌘ shortcuts never open and close the audio engine.
     check("a highlight doesn't start the mic at the press", !Voice.micAtArm(highlight: true))
     check("a talk still starts the mic at the press", Voice.micAtArm(highlight: false))
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
 }
 // --test-livemic: the Live call's mic frames (16 kHz 16-bit mono PCM) from a 48 kHz float mic, and the crop chord
 // (⌃⌥A) never counting as a tap that opens or hangs up the call; exits 1 on a failure.
 if args.contains("--test-livemic") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     let mic = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
@@ -1639,7 +1999,9 @@ if args.contains("--test-livemic") {
     let one = discretePeak(3, live: [0])
     check("3 discrete channels, one with signal: still heard (peak \(one))", one > 3000)
     let msg = LivePCM.message(Data([1, 0, 2, 0]))
-    check("the frame message", msg["type"] as? String == "pcm" && msg["data"] as? String == "AQACAA==")
+    check("the frame message", msg["type"] as? String == "pcm" && msg["data"] as? String == "AQACAA==" && msg["vad"] == nil)
+    let msgVad = LivePCM.message(Data([1, 0, 2, 0]), vad: 0.87)
+    check("the frame message carries neural vad when present", msgVad["type"] as? String == "pcm" && msgVad["data"] as? String == "AQACAA==" && abs((msgVad["vad"] as? Double ?? -1) - 0.87) < 0.002)
     check("⌃⌥A (the crop) is a shortcut, not a tap", Voice.isShortcut(extra: false, heldAtArm: [], now: [0x00]))
     // Circling in a call is the highlight chord's: a closed circle on release is a look; no circle just clears the
     // ink and leaves the call as it is. The talk chord in a call is a plain tap that opens or hangs up.
@@ -1649,10 +2011,144 @@ if args.contains("--test-livemic") {
     // Not asked yet, or an ad-hoc update whose old grant no longer matches (macOS reports it as not asked): ask, as a take does.
     check("not asked yet: the call asks for the mic", LiveMic.access(.notDetermined) == .ask)
     check("turned off: refused", LiveMic.access(.denied) == .refused && LiveMic.access(.restricted) == .refused)
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
+}
+// --test-rnnoise: verifies Xiph RNNoise (nnnoiseless) C ABI, broadband noise attenuation (>15 dB),
+// low noise VAD, speech-like signal pass-through & throughput, smooth VAD gate hangover, and LivePCM integration.
+if args.contains("--test-rnnoise") {
+    ranTest = true
+    var bad = 0
+    func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
+    func energy(_ xs: [Float]) -> Double { xs.reduce(0.0) { $0 + Double($1) * Double($1) } }
+
+    // 1) Broadband acoustic room/fan noise attenuation (>15 dB without gate, >40 dB with gate, low VAD).
+    let rawFilter = RNNoiseFilter(enabled: true, threshold: 0.65, gateEnabled: false)
+    let gatedFilter = RNNoiseFilter(enabled: true, threshold: 0.65, gateEnabled: true, hangoverFrames: 25)
+    var seed: UInt32 = 0x1234_5678
+    var prev: Float = 0
+    var inE = 0.0, rawOutE = 0.0, gatedOutE = 0.0, vadSum = 0.0
+    let noiseFrames = 120, warmup = 30
+    for f in 0 ..< noiseFrames {
+        var chunk = [Float](repeating: 0, count: 480)
+        for i in 0 ..< 480 {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5
+            let u = Float(seed) / Float(UInt32.max) * 2.0 - 1.0
+            prev = 0.92 * prev + 0.08 * u
+            chunk[i] = prev * 0.12
+        }
+        let r1 = rawFilter.processSamples48k(chunk)
+        let r2 = gatedFilter.processSamples48k(chunk)
+        if f >= warmup {
+            inE += energy(chunk)
+            rawOutE += energy(r1.samples)
+            gatedOutE += energy(r2.samples)
+            vadSum += Double(r1.peakVad)
+        }
+    }
+    let rawAttenDb = 10.0 * log10(inE / max(rawOutE, 1e-12))
+    let gatedAttenDb = 10.0 * log10(inE / max(gatedOutE, 1e-12))
+    let noiseAvgVad = vadSum / Double(noiseFrames - warmup)
+    check("RNNoise broadband noise attenuation > 15 dB (raw=\(String(format: "%.1f", rawAttenDb)) dB, gated=\(String(format: "%.1f", gatedAttenDb)) dB)", rawAttenDb > 15.0 && gatedAttenDb > 30.0)
+    check("RNNoise broadband noise has low VAD (avg=\(String(format: "%.3f", noiseAvgVad)))", noiseAvgVad < 0.25)
+
+    // 2) Speech-like harmonic modulated signal passes through with high VAD + fast throughput + smooth 250 ms hangover.
+    let speechFilter = RNNoiseFilter(enabled: true, threshold: 0.55, gateEnabled: true, hangoverFrames: 25)
+    var peakVad: Float = 0
+    var speechInE = 0.0, speechOutE = 0.0
+    let t0 = uptime()
+    for f in 0 ..< 100 {
+        var chunk = [Float](repeating: 0, count: 480)
+        for i in 0 ..< 480 {
+            let t = Float(f * 480 + i) / 48000.0
+            let f0: Float = 135.0 + 18.0 * sin(2 * .pi * 2.2 * t)
+            let env: Float = 0.45 + 0.55 * abs(sin(2 * .pi * 3.5 * t))
+            let sig: Float = 0.40 * sin(2 * .pi * f0 * t)
+                + 0.32 * sin(2 * .pi * (f0 * 2) * t)
+                + 0.24 * sin(2 * .pi * (f0 * 3) * t)
+                + 0.18 * sin(2 * .pi * (f0 * 5) * t)
+                + 0.12 * sin(2 * .pi * (f0 * 8) * t)
+            chunk[i] = sig * env * 0.28
+        }
+        let res = speechFilter.processSamples48k(chunk)
+        if f >= 15 {
+            speechInE += energy(chunk)
+            speechOutE += energy(res.samples)
+            peakVad = max(peakVad, res.peakVad)
+        }
+    }
+    let elapsedMs = (uptime() - t0) * 1000.0
+    check("speech-like modulated tone achieves high neural VAD (peak=\(String(format: "%.3f", peakVad)))", peakVad > 0.5)
+    check("speech-like signal passes through gated RNNoise (ratio=\(String(format: "%.2f", sqrt(speechOutE / max(speechInE, 1e-12)))))", speechOutE > speechInE * 0.08)
+    check("RNNoise throughput is real-time safe (100 frames / 1s audio in \(String(format: "%.1f", elapsedMs)) ms)", elapsedMs < 250.0)
+
+    // After speech stops, 250 ms hangover keeps gate smoothly open for tail then drops to silence.
+    var tailEarlyE = 0.0, tailClosedE = 0.0
+    var tailSeed: UInt32 = 0xCAFE_BABE, tailPrev: Float = 0
+    for f in 0 ..< 45 {
+        // Broadband room noise after speech stops (no vocal pitch).
+        var chunk = [Float](repeating: 0, count: 480)
+        for i in 0 ..< 480 {
+            tailSeed ^= tailSeed << 13; tailSeed ^= tailSeed >> 17; tailSeed ^= tailSeed << 5
+            let u = Float(tailSeed) / Float(UInt32.max) * 2.0 - 1.0
+            tailPrev = 0.92 * tailPrev + 0.08 * u
+            chunk[i] = tailPrev * 0.08
+        }
+        let res = speechFilter.processSamples48k(chunk)
+        if f < 5 { tailEarlyE += energy(res.samples) }
+        if f >= 35 { tailClosedE += energy(res.samples) }
+    }
+    check("VAD gate smoothly closes after 250 ms hangover (early=\(String(format: "%.2e", tailEarlyE)), closed=\(String(format: "%.2e", tailClosedE)))", tailEarlyE > 1e-4 && tailClosedE <= 1e-10)
+
+    // 2b) Short transient click/burst (< 40 ms onsetFrames) must NOT open the gated RNNoise filter.
+    let clickFilter = RNNoiseFilter(enabled: true, threshold: 0.55, gateEnabled: true, hangoverFrames: 25, onsetFrames: 4)
+    var clickOutE = 0.0
+    var clickActiveMax: Float = 0.0
+    for f in 0 ..< 2 {
+        var burst = [Float](repeating: 0, count: 480)
+        for i in 0 ..< 480 {
+            let t = Float(f * 480 + i) / 48000.0
+            burst[i] = 0.35 * sin(2 * .pi * 180 * t) + 0.25 * sin(2 * .pi * 360 * t)
+        }
+        let res = clickFilter.processSamples48k(burst)
+        clickOutE += energy(res.samples)
+        clickActiveMax = max(clickActiveMax, res.activeRatio)
+    }
+    check("short 20 ms transient burst is rejected by onset hysteresis (energy=\(String(format: "%.2e", clickOutE)), active=\(String(format: "%.2f", clickActiveMax)))", clickOutE <= 1e-10 && clickActiveMax == 0.0)
+
+    // 3) LivePCM + RNNoiseFilter end-to-end (44.1 kHz stereo -> 48 kHz RNNoise -> 16 kHz Int16 PCM + vad).
+    let fmt44 = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+    let liveFilter = RNNoiseFilter(gateEnabled: true, hangoverFrames: 25, followSharedConfig: true)
+    RNNoiseConfig.shared.update(enabled: true, threshold: 0.65)
+    let livePcm = LivePCM(from: fmt44, rnnoise: liveFilter)!
+    var pcmTotal = 0, vadCount = 0
+    for k in 0 ..< 30 {
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt44, frameCapacity: 1024)!
+        buf.frameLength = 1024
+        for c in 0 ..< 2 {
+            for i in 0 ..< 1024 {
+                let t = Float(k * 1024 + i) / 44100.0
+                buf.floatChannelData![c][i] = 0.2 * sin(2 * .pi * 150 * t)
+            }
+        }
+        let (data, vad) = livePcm.convertWithVAD(buf)
+        pcmTotal += data.count
+        if let v = vad, v >= 0, v <= 1 { vadCount += 1 }
+    }
+    check("LivePCM + RNNoise resamples 44.1 kHz stereo to 16 kHz Int16 PCM with neural vad (bytes=\(pcmTotal), frames=\(vadCount))", pcmTotal > 10000 && pcmTotal % 2 == 0 && vadCount > 0)
+
+    // 4) Disabling RNNoiseConfig bypasses RNNoise and omits vad.
+    RNNoiseConfig.shared.update(enabled: false, threshold: 0.65)
+    let bypassBuf = AVAudioPCMBuffer(pcmFormat: fmt44, frameCapacity: 1024)!
+    bypassBuf.frameLength = 1024
+    for c in 0 ..< 2 { for i in 0 ..< 1024 { bypassBuf.floatChannelData![c][i] = 0.25 * sin(2 * .pi * 440 * Float(i) / 44100.0) } }
+    let (bypassData, bypassVad) = livePcm.convertWithVAD(bypassBuf)
+    check("disabling RNNoise bypasses filter and omits vad", !bypassData.isEmpty && bypassVad == nil)
+    RNNoiseConfig.shared.update(enabled: true, threshold: 0.65)
+    totalTestFailures += bad
 }
 // --test-mics: which mics a take tries when the first won't open; exits 1 on a failure.
 if args.contains("--test-mics") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     check("a picked mic is the only one tried", InputDevice.tries(picked: 7, current: 3, builtIn: 4) == [7])
@@ -1660,10 +2156,11 @@ if args.contains("--test-mics") {
     check("the default is the built-in: tried once by name", InputDevice.tries(picked: nil, current: 4, builtIn: 4) == [nil, 4])
     check("no live default: straight to the built-in", InputDevice.tries(picked: nil, current: nil, builtIn: 4) == [nil, 4])
     check("nothing else to try", InputDevice.tries(picked: nil, current: nil, builtIn: nil) == [nil])
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
 }
 // --test-clicks: which clicks count as changing the screen, with made-up element roles; exits 1 on a failure.
 if args.contains("--test-clicks") {
+    ranTest = true
     var bad = 0
     func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
     check("a link in a web page", ClickTarget.acts(roles: ["AXStaticText", "AXLink", "AXGroup", "AXWebArea"], count: 1))
@@ -1675,8 +2172,9 @@ if args.contains("--test-clicks") {
     check("a double-click on a list row opens it", ClickTarget.acts(roles: ["AXStaticText", "AXCell", "AXRow", "AXOutline"], count: 2))
     check("a double-click on page text doesn't (it selects a word)", !ClickTarget.acts(roles: ["AXStaticText", "AXWebArea"], count: 2))
     check("a link inside a list still counts", ClickTarget.acts(roles: ["AXLink", "AXCell", "AXRow", "AXTable"], count: 1))
-    exit(bad == 0 ? 0 : 1)
+    totalTestFailures += bad
 }
+if ranTest { exit(totalTestFailures == 0 ? 0 : 1) }
 // --wake-file <wav>: a recording through the real recogniser (with the mic boost) and the wake matcher, as live
 // listening would hear it. Prints one JSON line: whether it woke, what followed the phrase, the closest name.
 if let i = args.firstIndex(of: "--wake-file"), i + 1 < args.count {
@@ -1760,6 +2258,15 @@ Thread.detachNewThread {
             DispatchQueue.main.async { log(WakeWord.setName(word) ? "wake name: \(WakeWord.custom == nil ? "Jarvis" : "custom")" : "wake name refused") }
         // Jarvis is answering or speaking: don't listen for the phrase (it mustn't wake itself).
         case "wake_hold": let on = msg["on"] as? Bool == true; DispatchQueue.main.async { voice.wakeHold = on }
+        // On-device natural question detection in standby ("Quanto é 12 + 5?").
+        case "wake_question": let on = msg["on"] as? Bool ?? true; DispatchQueue.main.async { voice.setWakeQuestion(on) }
+        // RNNoise neural noise suppression + VAD gate settings (live mic + classic/wake audio).
+        case "rnnoise":
+            let on = msg["on"] as? Bool
+            let th = (msg["threshold"] as? NSNumber)?.floatValue
+            RNNoiseConfig.shared.update(enabled: on, threshold: th)
+            let snap = RNNoiseConfig.shared.snapshot()
+            log("rnnoise: \(snap.enabled ? "on" : "off") threshold=\(String(format: "%.2f", snap.threshold))")
         case "mute": if let on = msg["on"] as? Bool { DispatchQueue.main.async { OutputMute.enabled = on; if !on { OutputMute.end() } } }
         // The speech language for takes: a locale id such as "ar-SA", or "auto" / "" for the Mac's own languages.
         case "lang": let id = msg["id"] as? String ?? ""; DispatchQueue.main.async { voice.setSpeechLang(id) }

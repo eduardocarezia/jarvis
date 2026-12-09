@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
+import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, DEFAULT_LIVE_SPEED, LIVE_SPEED_CHOICES, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice, normalizeLiveSpeed, setLiveSpeed } from '../voicemode.mjs';
 import { GEMINI_VOICES } from '../gemini.mjs';
 
 const src = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
@@ -78,4 +78,19 @@ assert.match(rl, /\$\('gvoice'\)\.value = state\.liveVoice/);
 assert.match(guide, /if \(replies\.live\(\)\) \{ state\.liveVoice = v; send\(\{ type: 'ob_livevoice', voice: v \}\); \}/);
 assert.match(page, /<p class="lead" id="voice-lead">/);
 assert.match(src('../../../onboarding/onboarding.css'), /\.rows\[hidden\] \{ display: none; \}/, 'Live hides the mic rows (a grid ignores hidden)');
+
+// Live speech / response speed choices & normalization.
+assert.equal(DEFAULT_LIVE_SPEED, 1);
+assert.deepEqual(LIVE_SPEED_CHOICES, [1, 1.25, 1.5, 1.75, 2]);
+assert.equal(normalizeLiveSpeed(undefined), 1);
+assert.equal(normalizeLiveSpeed(1.5), 1.5);
+assert.equal(normalizeLiveSpeed(1.4), 1.5);
+assert.equal(normalizeLiveSpeed(3), 2);
+const sc = {};
+assert.equal(setLiveSpeed(sc, 1.5), true);
+assert.equal(sc.liveSpeed, 1.5);
+assert.equal(setLiveSpeed(sc, 99), false);
+assert.equal(sc.liveSpeed, 1.5);
+assert.match(side, /liveSpeed: DEFAULT_LIVE_SPEED/);
+assert.match(panel, /act\(`livespeed:\$\{x\}`\)/);
 console.log('voice mode tests: passed');

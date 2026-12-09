@@ -51,8 +51,8 @@ assert.equal(answers()[0][1].msg.text, null);
 
 host({ kind: 'live', state: 'closed' });
 assert.ok(bubbles.filter((b) => b.kind === 'listen').every((b) => b.closed), 'hanging up closes the bubble');
-// Esc in a Live call hangs it up (the same hang-up as a tap of the chord), and Esc is held for the whole call even
-// with Jarvis off screen; after the call it is let go. Outside a call, Esc is unchanged.
+// Esc in a Live call: only held when Jarvis has visible UI (bubble, listening, active reply) so Esc in other apps
+// never accidentally hangs up a background Live call. When Jarvis UI is up, Esc still hangs up cleanly.
 {
   const sent = () => calls.filter(([c]) => c === 'sidecar_send').map(([, a]) => JSON.parse(JSON.stringify(a.msg))); // out of the vm's realm
   const tick = () => { for (const f of ticks) f(); };
@@ -63,16 +63,32 @@ assert.ok(bubbles.filter((b) => b.kind === 'listen').every((b) => b.closed), 'ha
   assert.equal(escHeld(), false, 'nothing on screen: Esc is let go');
   host({ kind: 'live', state: 'connecting', hint: 'Live · Connecting…' });
   tick();
-  assert.equal(escHeld(), true, 'held while the call is being made');
+  assert.equal(escHeld(), true, 'held while the connecting bubble is open');
   host({ kind: 'esc' });
-  assert.deepEqual(sent().at(-1), { type: 'live_hangup', via: 'esc' }, 'Esc while connecting drops the call');
+  assert.deepEqual(sent().at(-1), { type: 'live_hangup', via: 'esc' }, 'Esc while connecting bubble is up drops the call');
   host({ kind: 'live', state: 'closed' });
   host({ kind: 'live', state: 'connecting', hint: 'Live · Connecting…' });
   host({ kind: 'live', state: 'listening', hint: 'Live · Listening…' });
   host({ kind: 'live', turn: true });
+  // When Jarvis is hidden and idle in a Live call, global Esc is NOT hijacked from other Mac apps!
+  tick();
+  assert.equal(escHeld(), false, 'Esc is free for other apps when Live is idle in the background');
   host({ kind: 'agent', e: { type: 'start' } }); // she is answering
   tick();
-  assert.equal(escHeld(), true, 'held while the call is open');
+  assert.equal(escHeld(), true, 'held while she is actively replying');
+  // Stray heard caption during active reply must NOT close speech bubble or drop subsequent reply text!
+  const appended = [];
+  const origSay = agent.say;
+  agent.say = (_, o) => {
+    const h = origSay(_, o);
+    h.append = (txt) => appended.push(txt);
+    return h;
+  };
+  host({ kind: 'agent', e: { type: 'text', text: 'Primeira parte. ' } });
+  host({ kind: 'live', heard: 'ruido' });
+  host({ kind: 'agent', e: { type: 'text', text: 'Segunda parte.' } });
+  assert.deepEqual(appended, ['Primeira parte. ', 'Segunda parte.'], 'stray heard during reply never drops reply text');
+  agent.say = origSay;
   host({ kind: 'esc' });
   assert.deepEqual(sent().at(-1), { type: 'live_hangup', via: 'esc' }, 'Esc while she speaks hangs up, not only stops her');
   host({ kind: 'agent', e: { type: 'done' } });

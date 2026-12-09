@@ -17,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_VOICE, FISH_MODELS, FREE_MODEL, FishVoice, RATE, fishAccount } from './fish.mjs';
 import { StudioVoice, studioStatus } from './voicestudio.mjs';
+import { MACOS_RATE, MacosVoice } from './macosvoice.mjs';
 import { cueFeel } from './speech.mjs';
 import { GEMINI_DEFAULT_VOICE, GEMINI_MODEL, GEMINI_MODELS, GEMINI_PITCH, GEMINI_RATE, GeminiVoice, geminiAccount } from './gemini.mjs';
 
@@ -82,7 +83,7 @@ export function voiceProblemText(what, name) {
 }
 
 // beatStore: { read(name), write(name, data) }, where beats made here are kept between runs (none: made again each run).
-export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, FishVoiceImpl = FishVoice, account = fishAccount, providers = {}, beatPhrases = BEATS, bundled = bundledBeats(), beatStore = null, LocalVoiceImpl = StudioVoice, localStatus = studioStatus, prewarmMs = PREWARM_MS,
+export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, FishVoiceImpl = FishVoice, account = fishAccount, providers = {}, beatPhrases = BEATS, bundled = bundledBeats(), beatStore = null, LocalVoiceImpl = StudioVoice, localStatus = studioStatus, MacosVoiceImpl = MacosVoice, macosAvailable = process.platform === 'darwin', prewarmMs = PREWARM_MS,
   keepWarmMs = KEEP_WARM_MS, keepWarmIdleMs = KEEP_WARM_IDLE_MS, studioQuietMs = STUDIO_QUIET_MS, now = () => Date.now(), setTimer = (f, ms) => setTimeout(f, ms), clearTimer = (h) => clearTimeout(h) }) {
   const all = { ...PROVIDERS, fish: { ...PROVIDERS.fish, Voice: FishVoiceImpl, account }, ...providers };
   let P = all.fish; // the service in use
@@ -161,6 +162,8 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
 
   // VoiceStudio: on while picked (it needs no key); local is its last check ({ ok, reason, message, engine, voices, … }).
   let localOn = false, localVoice = null, local = null, studioMode = 'short';
+  // Native macOS `/usr/bin/say`: zero-cost, zero-key local TTS; never falls back to a paid service.
+  let macosOn = false, macosVoice = null;
   let lastReq = -Infinity, lastReply = -Infinity; // VoiceStudio: when its last request went out, and its last real reply
   let warmTimer = null, pinging = null; // the keep-warm schedule (null: off); the throwaway request in flight
   // Is VoiceStudio up, with a usable engine selected? Never throws; the answer is kept for the panel.
@@ -248,10 +251,51 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     return me;
   }
 
+  // A reply in native macOS `/usr/bin/say`: zero-key, zero-cost, instant per-sentence PCM, no paid fallback.
+  function startMacos() {
+    stopAll();
+    const id = `s${++seq}`, said = [], t0 = Date.now();
+    let heard = false, done = false, v = null;
+    const finish = (whole = false) => {
+      if (done) return;
+      done = true;
+      const chars = whole && heard ? said.join(' ').replace(/\[[^\]]*\]\s*/g, '').length : 0;
+      emit({ kind: 'speech', id, end: true, ...(chars ? { chars } : {}) });
+      if (current === me) current = null;
+    };
+    const me = {
+      id,
+      say(s) { if (done) return; said.push(s); v.say(s); },
+      beat() { return false; },
+      end() { if (!done) v.end(); },
+      abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
+    };
+    v = new MacosVoiceImpl({
+      voice: macosVoice,
+      onAudio: (pcm, rate = MACOS_RATE) => {
+        if (done) return;
+        if (!heard) { heard = true; log('speech_first_audio', { id, provider: 'macos', ms: Date.now() - t0 }); }
+        emit({ kind: 'speech', id, rate: rate || MACOS_RATE, pcm: Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString('base64') });
+      },
+      onEnd: () => finish(true),
+      onError: (err) => {
+        if (done) return;
+        log('speech_error', { id, provider: 'macos', heard: !!err?.heard, message: err?.message });
+        if (!heard) onProblem({ provider: 'macos', reason: 'error', message: err?.message || 'macOS voice failed.' });
+        finish();
+      },
+    });
+    log('speech_start', { id, provider: 'macos', voice: macosVoice });
+    v.open?.();
+    current = me;
+    return me;
+  }
+
   // Fish only: open the socket now, while the user is still talking, so the reply's first sentence doesn't wait for
   // the connection (0.4-1.4 s). The socket has placeholder callbacks until start() takes it; one nothing takes is
   // closed after prewarmMs.
   function prewarm() {
+    if (macosOn) return;
     // VoiceStudio: its engine is woken with a throwaway word when the last request is old enough (and no reply runs).
     if (localOn) { if (!current && now() - lastReq > studioQuietMs) ping(); return; }
     if (!key || P.id !== 'fish') return;
@@ -284,6 +328,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
 
   /** A new reply's voice, its socket opening now. say(sentence) as they come, then end(). */
   function start() {
+    if (macosOn) return startMacos();
     if (localOn) return startLocal();
     if (!key) return null;
     stopAll();
@@ -367,7 +412,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   }
 
   return {
-    setKey(k) { if (localOn) return; if ((k || null) !== key) { beats = new Map(); dropPrewarm(); if (!k) stopAll(); } key = k || null; if (key) check(); },
+    setKey(k) { if (localOn || macosOn) return; if ((k || null) !== key) { beats = new Map(); dropPrewarm(); if (!k) stopAll(); } key = k || null; if (key) check(); },
     // The user's pick. Beats are remade in it; with no credit it stays on the free tier until there is some.
     setModel(m) {
       if (!P.models.includes(m) || m === P.freeModel || m === pref) return;
@@ -380,6 +425,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     // the key is real, not that the service will speak with it (Gemini refuses some regions; free allowances run out).
     // { ok: true } or { ok: false, status, message }.
     probe(text = 'Hi.') {
+      if (macosOn) return Promise.resolve({ ok: !!macosAvailable });
       if (localOn || !key) return Promise.resolve(localOn ? { ok: true } : { ok: false, status: null, message: 'no key' });
       return new Promise((done) => {
         const v = new P.Voice({ key, voice, model, onAudio: () => { v.abort(); done({ ok: true }); }, onEnd: () => done({ ok: true }), onError: (e) => done({ ok: false, status: e.status ?? null, message: e.message }) }).open();
@@ -387,24 +433,31 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       });
     },
     setVoice(v) { if ((v || P.defaultVoice) !== voice) beats = new Map(); voice = v || P.defaultVoice; if (key) warm(); },
-    // Fish Audio, Gemini or VoiceStudio. Starts clean: the key, voice and model are the old service's, so set them again after.
+    // Fish Audio, Gemini, VoiceStudio or macOS native `say`. Starts clean: the key, voice and model are the old service's, so set them again after.
     setProvider(id) {
       const p = all[id];
       dropPrewarm(); // a socket opened for the old service is never used for the new one
+      if (id === 'macos') {
+        if (!macosAvailable || macosOn) return;
+        stopWarm();
+        if (key || localOn) stopAll();
+        localOn = false; macosOn = true; key = null; checking = null; warming = null; beats = new Map();
+        return;
+      }
       if (id === 'voicestudio') {
         if (localOn) return;
-        if (key) stopAll();
-        localOn = true; key = null; checking = null; warming = null; beats = new Map();
+        if (key || macosOn) stopAll();
+        macosOn = false; localOn = true; key = null; checking = null; warming = null; beats = new Map();
         checkLocal();
         return;
       }
-      if (!p || (p === P && !localOn)) return;
+      if (!p || (p === P && !localOn && !macosOn)) return;
       stopWarm();
-      if (key || localOn) stopAll(); // nothing can be playing without a key or VoiceStudio (and nothing is sent when the app is just starting)
-      localOn = false; P = p; key = null; checking = null; warming = null; beats = new Map();
+      if (key || localOn || macosOn) stopAll(); // nothing can be playing without a key, VoiceStudio or macOS (and nothing is sent when the app is just starting)
+      localOn = false; macosOn = false; P = p; key = null; checking = null; warming = null; beats = new Map();
       voice = p.defaultVoice; pref = p.pick ?? p.models[0]; model = pref;
     },
-    get provider() { return localOn ? 'voicestudio' : P.id; },
+    get provider() { return macosOn ? 'macos' : localOn ? 'voicestudio' : P.id; },
     // How the reply is cut for the SpeechText: VoiceStudio's first chunk is short and its spoken part is capped; others as before.
     localOpts() { return localOn ? { early: true, cap: STUDIO_CAPS[studioMode] ?? 0 } : { early: false, cap: 0 }; },
     // How much VoiceStudio speaks of a reply: 'short', 'medium' or 'full' (anything else is ignored).
@@ -414,11 +467,14 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     // The VoiceStudio voice (a saved profile id; null: the engine's default voice).
     setLocalVoice(v) { localVoice = typeof v === 'string' && v ? v : null; },
     get localVoice() { return localVoice; },
+    // The native macOS `say` voice name (e.g. 'Luciana'; null: default for UI language).
+    setMacosVoice(v) { macosVoice = typeof v === 'string' && v.trim() ? v.trim() : null; },
+    get macosVoice() { return macosVoice; },
     get local() { return local; },
     checkLocal,
     get ready() { return beats.size + beatPhrases.filter((p) => !beats.has(p) && shipped()?.has(p)).length; },
     get model() { return model; },
-    get on() { return localOn || !!key; },
+    get on() { return macosOn || localOn || !!key; },
     check,
     start,
     prewarm,

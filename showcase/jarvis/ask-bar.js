@@ -101,10 +101,11 @@
     open({ placeholder = '', value = '', label = '', cursor: c = null, onKey, onPress, onLeft } = {}) {
       if (!el) build();
       cb = { onKey, onPress, onLeft };
+      const tr = (s) => (s && window.JarvisI18n ? window.JarvisI18n.tr(s) : String(s ?? ''));
       const back = !value && draft;
-      ta.value = back ? draft : String(value); ta.placeholder = placeholder;
+      ta.value = back ? draft : String(value); ta.placeholder = tr(placeholder);
       draft = '';
-      if (label) ta.setAttribute('aria-label', label);
+      if (label) ta.setAttribute('aria-label', tr(label));
       // No cursor seen yet (Wayland, until it crosses the overlay): the upper middle of the screen.
       const B = bounds();
       cursor = c ?? cursor ?? [(B.l + B.r) / 2 - 160 - AHEAD, B.t + (B.b - B.t) / 3];

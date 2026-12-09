@@ -39,6 +39,10 @@ const ONBOARDING_LABEL: &str = "onboarding";
 const PANEL_LABEL: &str = "panel";
 /// When the panel last hid because it lost focus: a click on the icon that caused it mustn't reopen it.
 static PANEL_BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the panel was last asked to show: ignore immediate macOS focus bounces during app/window activation.
+static PANEL_SHOWN: Mutex<Option<Instant>> = Mutex::new(None);
+/// Grace window after showing the panel before a focus-loss event hides it (macOS activation handoff).
+const PANEL_FOCUS_GRACE_MS: u64 = 180;
 /// Counts opens, so a close that's still playing its animation can tell it was opened again and stay up.
 static PANEL_GEN: AtomicUsize = AtomicUsize::new(0);
 /// The close animation is playing (the window is still on screen, but on its way out).
@@ -371,6 +375,230 @@ fn set_typing(app: AppHandle, window: WebviewWindow, on: bool) {
     let _ = &app;
 }
 
+/// Merges an in-process permission check with a helper's result (`granted` always wins).
+fn merge_perm_state(in_process: Option<&str>, helper: Option<&str>) -> &'static str {
+    if in_process == Some("granted") || helper == Some("granted") {
+        "granted"
+    } else if in_process == Some("denied") || helper == Some("denied") {
+        "denied"
+    } else {
+        "unknown"
+    }
+}
+
+/// Maps AVAuthorizationStatus (NSInteger) to Jarvis's permission strings.
+#[cfg(any(target_os = "macos", test))]
+fn av_auth_status_str(status: isize) -> Option<&'static str> {
+    match status {
+        3 => Some("granted"),
+        1 | 2 => Some("denied"),
+        0 => Some("unknown"),
+        _ => None,
+    }
+}
+
+/// Direct in-process macOS Accessibility check on the main `com.erictech.jarvis` process.
+/// When `prompt == true`, calls `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`
+/// so macOS registers Jarvis.app itself in Privacy & Security -> Accessibility.
+#[cfg(target_os = "macos")]
+fn in_process_accessibility(prompt: bool) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    unsafe {
+        if !prompt {
+            return AXIsProcessTrusted();
+        }
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let vals = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_process_accessibility(_prompt: bool) -> bool {
+    false
+}
+
+/// Direct in-process macOS Screen Recording check on `com.erictech.jarvis`.
+/// When `request == true`, calls `CGRequestScreenCaptureAccess()` so macOS registers Jarvis.app itself.
+#[cfg(target_os = "macos")]
+fn in_process_screen(request: bool) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    unsafe {
+        if request {
+            CGRequestScreenCaptureAccess()
+        } else {
+            CGPreflightScreenCaptureAccess()
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_process_screen(_request: bool) -> bool {
+    false
+}
+
+/// Direct in-process macOS Microphone TCC status via `AVCaptureDevice.authorizationStatusForMediaType(AVMediaTypeAudio)`.
+#[cfg(target_os = "macos")]
+fn in_process_mic() -> Option<&'static str> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeAudio: *const AnyObject;
+    }
+    unsafe {
+        let cls = AnyClass::get(c"AVCaptureDevice")?;
+        let media = AVMediaTypeAudio;
+        if media.is_null() {
+            return None;
+        }
+        let status: isize = msg_send![cls, authorizationStatusForMediaType: media];
+        av_auth_status_str(status)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_process_mic() -> Option<&'static str> {
+    None
+}
+
+/// Checks `jarvis-hands trusted` in the helper process.
+fn helper_accessibility(prompt: bool) -> bool {
+    let Some(bin) = helper_binary("jarvis-hands") else { return false };
+    let mut cmd = Command::new(bin);
+    cmd.arg("trusted");
+    if prompt {
+        cmd.arg("--prompt");
+    }
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|v| v.get("trusted").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Accessibility (reading and controlling other apps): granted if EITHER the main Jarvis.app process
+/// (`AXIsProcessTrusted`) OR `jarvis-hands trusted` reports trusted.
+fn accessibility(prompt: bool) -> &'static str {
+    if in_process_accessibility(prompt) || helper_accessibility(false) {
+        "granted"
+    } else {
+        "unknown"
+    }
+}
+
+/// Merges direct in-process macOS TCC status with `jarvis-voice --perms` output (`granted` wins if either is granted).
+#[cfg(target_os = "macos")]
+fn merge_macos_perms(mut helper: Value, ax_state: &'static str) -> Value {
+    let screen = merge_perm_state(
+        if in_process_screen(false) { Some("granted") } else { Some("unknown") },
+        helper.get("screen").and_then(Value::as_str),
+    );
+    let mic = merge_perm_state(in_process_mic(), helper.get("mic").and_then(Value::as_str));
+    helper["screen"] = json!(screen);
+    helper["mic"] = json!(mic);
+    helper["accessibility"] = json!(ax_state);
+    helper
+}
+
+/// Read-only code signing & `Jarvis Self-Signed` certificate trust summary for diagnostics.
+#[cfg(target_os = "macos")]
+fn macos_codesign_diagnostics() -> Value {
+    const SELF_SIGNED_SHA1: &str = "936660E63DEBE69BCF07DA3E2B20966D02B1165C";
+    let exe = std::env::current_exe().ok();
+    let app_bundle = exe.as_ref().and_then(|e| {
+        e.ancestors()
+            .find(|p| p.extension().is_some_and(|x| x == "app"))
+            .map(PathBuf::from)
+    });
+    let target = app_bundle.as_ref().or(exe.as_ref());
+    let codesign_info = target.and_then(|p| {
+        Command::new("codesign")
+            .args(["-dvv"])
+            .arg(p)
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+    });
+    let authority = codesign_info
+        .as_deref()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Authority=")))
+        .map(str::to_owned);
+    let identifier = codesign_info
+        .as_deref()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Identifier=")))
+        .map(str::to_owned);
+    let keychain_path = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Keychains/jarvis-codesign.keychain-db"));
+    let keychain_exists = keychain_path.as_ref().is_some_and(|p| p.is_file());
+    let cert_present = keychain_path.as_ref().filter(|p| p.is_file()).is_some_and(|kp| {
+        Command::new("security")
+            .args(["find-certificate", "-c", "Jarvis Self-Signed", "-Z"])
+            .arg(kp)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(SELF_SIGNED_SHA1))
+    });
+    let trusted = Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(SELF_SIGNED_SHA1));
+    json!({
+        "identifier": identifier,
+        "authority": authority,
+        "self_signed_sha1": SELF_SIGNED_SHA1,
+        "keychain_exists": keychain_exists,
+        "self_signed_cert_present": cert_present,
+        "self_signed_trusted": trusted,
+    })
+}
+
 /// Runs the voice helper in a one-shot permission mode and returns what it printed.
 fn helper_perms(args: &[&str]) -> Value {
     let Some(bin) = voice_binary() else { return json!({ "type": "perms", "unsupported": true }) };
@@ -382,7 +610,7 @@ fn helper_perms(args: &[&str]) -> Value {
 }
 
 /// What the shell knows for a diagnostics report (the sidecar writes it): screens, the tray icon, the panel, the
-/// webview, the helpers, and the voice helper's view of permissions and microphones.
+/// webview, the helpers, and both in-process and helper views of permissions and microphones.
 fn diagnostics(app: &AppHandle) -> Value {
     let screens: Vec<Value> = app
         .available_monitors()
@@ -402,10 +630,33 @@ fn diagnostics(app: &AppHandle) -> Value {
         json!({ "visible": w.is_visible().ok(), "at": w.outer_position().ok().map(|p| [p.x, p.y]),
                 "size": w.outer_size().ok().map(|s| [s.width, s.height]), "opens_upward": PANEL_FROM_BOTTOM.load(Ordering::SeqCst) })
     });
-    let mut perms = helper_perms(&["--perms"]);
-    if cfg!(target_os = "macos") {
-        perms["accessibility"] = json!(accessibility(false));
-    }
+    let raw_helper = helper_perms(&["--perms"]);
+    #[cfg(target_os = "macos")]
+    let (perms, perms_detail, codesign) = {
+        let ip_ax = in_process_accessibility(false);
+        let h_ax = helper_accessibility(false);
+        let ip_scr = in_process_screen(false);
+        let ip_mic = in_process_mic();
+        let ax_state = if ip_ax || h_ax { "granted" } else { "unknown" };
+        let merged = merge_macos_perms(raw_helper.clone(), ax_state);
+        let detail = json!({
+            "in_process": {
+                "accessibility": ip_ax,
+                "screen": ip_scr,
+                "mic": ip_mic,
+            },
+            "helper": {
+                "voice": raw_helper,
+                "hands_accessibility": h_ax,
+            },
+        });
+        eprintln!(
+            "[perms] diagnostics in_process=(ax={ip_ax} screen={ip_scr} mic={ip_mic:?}) helper=(ax={h_ax} voice={raw_helper}) merged={merged}"
+        );
+        (merged, detail, macos_codesign_diagnostics())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (perms, perms_detail, codesign) = (raw_helper, Value::Null, Value::Null);
     // Windows and Linux: every microphone, the default one and the format it records in (voice-win --devices).
     let mics = if cfg!(any(windows, target_os = "linux")) { helper_perms(&["--devices"]) } else { Value::Null };
     json!({
@@ -421,23 +672,10 @@ fn diagnostics(app: &AppHandle) -> Value {
         "hands_helper": helper_binary("jarvis-hands").map(|p| p.exists()),
         "voice_running": app.state::<Voice>().0.lock().map(|v| v.is_some()).unwrap_or(false),
         "permissions": perms,
+        "permissions_detail": perms_detail,
+        "codesign": codesign,
         "microphones": mics,
     })
-}
-
-/// Accessibility (reading and controlling other apps) is checked by the hands helper.
-fn accessibility(prompt: bool) -> &'static str {
-    let Some(bin) = helper_binary("jarvis-hands") else { return "unknown" };
-    let mut cmd = Command::new(bin);
-    cmd.arg("trusted");
-    if prompt {
-        cmd.arg("--prompt");
-    }
-    let ok = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .and_then(|v| v.get("trusted").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if ok { "granted" } else { "unknown" }
 }
 
 #[tauri::command]
@@ -450,13 +688,19 @@ async fn perm_status() -> Value {
     if !cfg!(target_os = "macos") {
         return json!({ "type": "perms", "unsupported": true });
     }
-    tauri::async_runtime::spawn_blocking(|| {
-        let mut v = helper_perms(&["--perms"]);
-        v["accessibility"] = json!(accessibility(false));
-        v
-    })
-    .await
-    .unwrap_or(Value::Null)
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let helper = helper_perms(&["--perms"]);
+            merge_macos_perms(helper, accessibility(false))
+        })
+        .await
+        .unwrap_or(Value::Null)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        json!({ "type": "perms", "unsupported": true })
+    }
 }
 
 /// Shows the system prompt for one permission (mic waits for the answer), then returns the new state.
@@ -465,18 +709,41 @@ async fn perm_request(kind: String) -> Value {
     if !cfg!(target_os = "macos") || !["mic", "speech", "screen", "accessibility"].contains(&kind.as_str()) {
         return json!({ "type": "perms", "unsupported": true });
     }
-    if kind == "accessibility" {
-        // Shows macOS's "would like to control this computer" dialog; it opens Settings itself.
-        return tauri::async_runtime::spawn_blocking(|| {
-            let state = accessibility(true);
-            let mut v = helper_perms(&["--perms"]);
-            v["accessibility"] = json!(state);
-            v
+    #[cfg(target_os = "macos")]
+    {
+        if kind == "accessibility" {
+            // Shows macOS's "would like to control this computer" dialog directly for Jarvis.app.
+            return tauri::async_runtime::spawn_blocking(|| {
+                let state = accessibility(true);
+                merge_macos_perms(helper_perms(&["--perms"]), state)
+            })
+            .await
+            .unwrap_or(Value::Null);
+        }
+        if kind == "screen" {
+            // Registers Jarvis.app (com.erictech.jarvis) itself in Screen Recording via CGRequestScreenCaptureAccess().
+            return tauri::async_runtime::spawn_blocking(|| {
+                let granted = in_process_screen(true);
+                let mut v = merge_macos_perms(helper_perms(&["--perms"]), accessibility(false));
+                if granted {
+                    v["screen"] = json!("granted");
+                }
+                v
+            })
+            .await
+            .unwrap_or(Value::Null);
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let helper = helper_perms(&["--request", &kind]);
+            merge_macos_perms(helper, accessibility(false))
         })
         .await
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
     }
-    tauri::async_runtime::spawn_blocking(move || helper_perms(&["--request", &kind])).await.unwrap_or(Value::Null)
+    #[cfg(not(target_os = "macos"))]
+    {
+        json!({ "type": "perms", "unsupported": true })
+    }
 }
 
 /// Opens one Privacy & Security pane in System Settings.
@@ -494,22 +761,99 @@ fn open_settings(pane: String) {
     let _ = Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}")).spawn();
 }
 
+/// Maps a Jarvis permission kind to Apple's official `/usr/bin/tccutil reset <Service>` name.
+fn tcc_service_for_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "screen" => Some("ScreenCapture"),
+        "accessibility" => Some("Accessibility"),
+        "mic" => Some("Microphone"),
+        _ => None,
+    }
+}
+
+/// Normalizes an optional UI language passed to `perm_guide`, defaulting to `"pt-BR"`.
+fn normalize_guide_lang(lang: Option<String>) -> String {
+    lang.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "pt-BR".to_owned())
+}
+
+/// User-triggered TCC reset for one macOS permission: runs Apple's official documented
+/// `/usr/bin/tccutil reset <Service> com.erictech.jarvis` to clear stale ad-hoc `cdhash` entries,
+/// then re-requests the permission in-process so macOS re-registers `com.erictech.jarvis` with
+/// its current `Jarvis Self-Signed` Designated Requirement.
+#[tauri::command]
+async fn perm_reset(kind: String) -> Result<Value, String> {
+    let service = tcc_service_for_kind(&kind)
+        .ok_or_else(|| format!("unsupported permission kind: {kind}"))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = service;
+        return Ok(json!({ "ok": false, "unsupported": true }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let kind_owned = kind;
+        tauri::async_runtime::spawn_blocking(move || {
+            const BUNDLE_ID: &str = "com.erictech.jarvis";
+            let output = Command::new("/usr/bin/tccutil")
+                .args(["reset", service, BUNDLE_ID])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("failed to run /usr/bin/tccutil: {e}"))?;
+            let ok = output.status.success();
+            let status = output.status.code();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            eprintln!("[perms] perm_reset kind={kind_owned} service={service} ok={ok} status={status:?} stderr={stderr:?}");
+            if ok {
+                match kind_owned.as_str() {
+                    "screen" => {
+                        let _ = in_process_screen(true);
+                    }
+                    "accessibility" => {
+                        let _ = in_process_accessibility(true);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(json!({
+                "ok": ok,
+                "service": service,
+                "stderr": stderr,
+                "status": status,
+            }))
+        })
+        .await
+        .map_err(|e| format!("perm_reset task failed: {e}"))?
+    }
+}
+
 /// Takes one throwaway screenshot to prove Screen Recording really works, not just that it's switched on.
+/// Checks in-process `CGPreflightScreenCaptureAccess()` and verifies real capture via `jarvis-hands screencheck`.
 #[tauri::command]
 async fn screen_check() -> Value {
     if !cfg!(target_os = "macos") {
         return json!({ "unsupported": true });
     }
     tauri::async_runtime::spawn_blocking(|| {
-        let Some(bin) = helper_binary("jarvis-hands") else { return json!({ "unsupported": true }) };
-        Command::new(bin)
+        let preflight = in_process_screen(false);
+        let Some(bin) = helper_binary("jarvis-hands") else {
+            return json!({ "ok": true, "seen": preflight, "preflight": preflight });
+        };
+        let mut res = Command::new(bin)
             .arg("screencheck")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .unwrap_or_else(|| json!({ "seen": false }))
+            .unwrap_or_else(|| json!({ "seen": false }));
+        let helper_seen = res.get("seen").and_then(Value::as_bool).unwrap_or(false);
+        res["seen"] = json!(helper_seen);
+        res["preflight"] = json!(preflight);
+        res
     })
     .await
     .unwrap_or_else(|_| json!({ "seen": false }))
@@ -519,19 +863,20 @@ async fn screen_check() -> Value {
 /// "screen"): Jarvis' icon to drag into the list, in case macOS left it out. Any other kind just
 /// closes it. The helper waits for Settings to open and leaves once its stdin (held here) closes.
 #[tauri::command]
-fn perm_guide(app: AppHandle, kind: Option<String>) {
+fn perm_guide(app: AppHandle, kind: Option<String>, lang: Option<String>) {
     stop_perm_guide(&app);
     #[cfg(target_os = "macos")]
     {
         let Some(kind) = kind.filter(|k| k == "accessibility" || k == "screen") else { return };
         let Some(bin) = helper_binary("jarvis-hands") else { return };
+        let lang = normalize_guide_lang(lang);
         // The Jarvis.app around this binary; a dev build has none, so the panel shows text only.
         let bundle = std::env::current_exe()
             .ok()
             .and_then(|e| e.ancestors().find(|p| p.extension().is_some_and(|x| x == "app")).map(|p| p.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let child = Command::new(bin)
-            .args(["guide", &kind, &bundle])
+            .args(["guide", &kind, &bundle, &lang])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log_stdio("sidekick-guide.log"))
@@ -546,7 +891,7 @@ fn perm_guide(app: AppHandle, kind: Option<String>) {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = kind;
+    let _ = (kind, lang);
 }
 
 fn stop_perm_guide(app: &AppHandle) {
@@ -601,7 +946,7 @@ fn panel_hide(app: AppHandle) {
 #[tauri::command]
 async fn pick_folder(app: AppHandle, title: Option<String>, start: Option<String>) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    let mut d = app.dialog().file().set_title(title.unwrap_or_else(|| "Choose a folder".into()));
+    let mut d = app.dialog().file().set_title(title.unwrap_or_else(|| "Escolher uma pasta".into()));
     if let Some(s) = start.filter(|s| std::path::Path::new(s).is_dir()) {
         d = d.set_directory(s);
     }
@@ -696,6 +1041,67 @@ fn tray_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, n as u32, n as u32)
 }
 
+/// Stable macOS NSStatusItem autosave name so menu bar placement persists cleanly across launches.
+#[cfg(target_os = "macos")]
+const TRAY_AUTOSAVE_NAME: &str = "com.erictech.jarvis.tray";
+/// Preferred distance (in points from the right edge of the menu bar) on first launch.
+/// Empirically verified on macOS 26.5.1: `1.0` places the status item in the #1 rightmost third-party slot
+/// immediately next to Control Center & Spotlight (while never overwriting a user's later Cmd+drag position).
+#[cfg(target_os = "macos")]
+const TRAY_PREFERRED_POS: f64 = 1.0;
+
+#[cfg(target_os = "macos")]
+unsafe fn ns_string_from_cstr(s: &std::ffi::CStr) -> Option<*mut objc2::runtime::AnyObject> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let cls = AnyClass::get(c"NSString")?;
+    let ptr: *mut AnyObject = msg_send![cls, stringWithUTF8String: s.as_ptr()];
+    (!ptr.is_null()).then_some(ptr)
+}
+
+/// Seeds macOS UserDefaults `"NSStatusItem Preferred Position com.erictech.jarvis.tray"` = `1.0` on first launch
+/// (only when no position is saved yet, so we never fight a user's manual Cmd+drag placement).
+#[cfg(target_os = "macos")]
+fn seed_macos_tray_position() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    unsafe {
+        let Some(ud_cls) = AnyClass::get(c"NSUserDefaults") else { return };
+        let ud: *mut AnyObject = msg_send![ud_cls, standardUserDefaults];
+        if ud.is_null() {
+            return;
+        }
+        let Some(key) = ns_string_from_cstr(c"NSStatusItem Preferred Position com.erictech.jarvis.tray") else { return };
+        let existing: *mut AnyObject = msg_send![ud, objectForKey: key];
+        if existing.is_null() {
+            let _: () = msg_send![ud, setDouble: TRAY_PREFERRED_POS, forKey: key];
+            // Also seed the default Item-0 slot only if unset so initial creation before setAutosaveName lands in slot #1.
+            if let Some(item0_key) = ns_string_from_cstr(c"NSStatusItem Preferred Position Item-0") {
+                let existing0: *mut AnyObject = msg_send![ud, objectForKey: item0_key];
+                if existing0.is_null() {
+                    let _: () = msg_send![ud, setDouble: TRAY_PREFERRED_POS, forKey: item0_key];
+                }
+            }
+        }
+    }
+}
+
+/// Assigns the stable `autosaveName` to the Tauri tray's underlying `NSStatusItem` so macOS honours the
+/// seeded #1 position on first launch and remembers any subsequent user Cmd+drag position.
+#[cfg(target_os = "macos")]
+fn bind_macos_tray_autosave(tray: &tauri::tray::TrayIcon) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    let _ = tray.with_inner_tray_icon(|t| unsafe {
+        let Some(item) = t.ns_status_item() else { return };
+        let Some(name) = ns_string_from_cstr(c"com.erictech.jarvis.tray") else { return };
+        let item_ptr = Retained::as_ptr(&item) as *mut AnyObject;
+        let _: () = msg_send![item_ptr, setAutosaveName: name];
+        let _ = TRAY_AUTOSAVE_NAME;
+    });
+}
+
 // ---------- panel ----------
 
 // Wide enough for the sidebar beside a page as roomy as the old one-column panel.
@@ -710,7 +1116,7 @@ pub(crate) fn hide_panel(app: &AppHandle, why: &'static str) {
         return;
     }
     let gen = PANEL_GEN.load(Ordering::SeqCst);
-    let _ = w.eval("window.__panelShut&&__panelShut()");
+    let _ = w.eval(format!("window.__panelShut&&__panelShut({why:?})"));
     let app = app.clone();
     thread::spawn(move || {
         // A little past the animation, so its last frame has drawn before the window goes.
@@ -734,16 +1140,21 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
         if w.is_visible().unwrap_or(false) {
             // On its way out: a toggle lets it go, an open brings it back.
             let closing = PANEL_CLOSING.load(Ordering::SeqCst);
-            if toggle || !closing {
-                if toggle && !closing {
+            if toggle {
+                if !closing {
                     hide_panel(app, "icon");
                 }
                 return;
             }
-            PANEL_GEN.fetch_add(1, Ordering::SeqCst);
-            PANEL_CLOSING.store(false, Ordering::SeqCst);
-            let _ = w.eval(panel_open_js());
+            if closing {
+                PANEL_GEN.fetch_add(1, Ordering::SeqCst);
+                PANEL_CLOSING.store(false, Ordering::SeqCst);
+                let _ = w.eval(panel_open_js());
+                to_sidecar(app, &json!({ "type": "panel_open" }));
+            }
+            *PANEL_SHOWN.lock().unwrap() = Some(Instant::now());
             let _ = w.set_focus();
+            activate_window(app, PANEL_LABEL);
             return;
         }
     }
@@ -778,6 +1189,9 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
                     let app2 = app.clone();
                     w.on_window_event(move |e| {
                         if let tauri::WindowEvent::Focused(false) = e {
+                            if PANEL_SHOWN.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(PANEL_FOCUS_GRACE_MS)) {
+                                return;
+                            }
                             *PANEL_BLURRED.lock().unwrap() = Some(Instant::now());
                             hide_panel(&app2, "blur");
                         }
@@ -795,6 +1209,7 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
     PANEL_GEN.fetch_add(1, Ordering::SeqCst);
     PANEL_CLOSING.store(false, Ordering::SeqCst);
+    *PANEL_SHOWN.lock().unwrap() = Some(Instant::now());
     let _ = w.eval(panel_open_js());
     let _ = w.show();
     let _ = w.set_focus();
@@ -802,37 +1217,78 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     to_sidecar(app, &json!({ "type": "panel_open" }));
 }
 
-/// Right under the icon in the menu bar (macOS, or a taskbar at the top), right above it in a taskbar at the
-/// bottom (Windows), kept inside the screen's usable area. True when it's above the icon.
-fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) -> bool {
-    let icon = rect.map(|r| {
-        let p = r.position.to_physical::<f64>(1.0);
-        let z = r.size.to_physical::<f64>(1.0);
-        (p.x, p.y, z.width, z.height)
-    });
-    // The icon is in pixels of its own screen; the lookup takes pixels on Windows and points on macOS.
-    let k = tray_scale(app);
-    let monitor = match icon {
-        Some((x, y, iw, ih)) => app.monitor_from_point((x + iw / 2.0) / k, (y + ih / 2.0) / k).ok().flatten(),
-        None => None,
-    }
-    .or_else(|| app.primary_monitor().ok().flatten());
-    let Some(m) = monitor else { return false };
-    let s = m.scale_factor();
-    let wa = m.work_area();
-    let (ax, ay, aw, ah) = (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64);
+/// Computes the panel's physical `(x, y, width, height, opens_above)` inside a monitor's usable work area
+/// `(ax, ay, aw, ah)` at scale `scale`. `icon`, if valid, is `(x, y, w, h)` in the same physical-pixel space.
+fn panel_geometry(
+    work_area: (f64, f64, f64, f64),
+    scale: f64,
+    icon: Option<(f64, f64, f64, f64)>,
+) -> (f64, f64, f64, f64, bool) {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let (ax, ay, aw, ah) = work_area;
     let gap = 6.0 * s;
     let margin = 8.0 * s;
-    let h = (PANEL_H * s).min(ah - 2.0 * margin);
-    let pw = PANEL_W * s;
-    set_panel_size(w, pw, h, s);
-    let (cx, y, above) = match icon {
+    let pw = (PANEL_W * s).min((aw - 2.0 * margin).max(1.0));
+    let h = (PANEL_H * s).min((ah - 2.0 * margin).max(1.0));
+    let valid_icon = icon.filter(|(x, y, iw, ih)| {
+        x.is_finite() && y.is_finite() && iw.is_finite() && ih.is_finite() && *iw > 0.0 && *ih > 0.0
+    });
+    let (cx, y, above) = match valid_icon {
         Some((x, y, iw, ih)) if y + ih / 2.0 < ay + ah / 2.0 => (x + iw / 2.0, (y + ih).max(ay) + gap, false),
         Some((x, y, iw, _)) => (x + iw / 2.0, y.min(ay + ah) - h - gap, true),
         None => (ax + aw - pw / 2.0 - margin, ay + gap, false),
     };
     let x = (cx - pw / 2.0).clamp(ax + margin, (ax + aw - pw - margin).max(ax + margin));
     let y = y.clamp(ay + margin.min(gap), (ay + ah - h - margin).max(ay));
+    (x, y, pw, h, above)
+}
+
+/// Right under the icon in the menu bar (macOS, or a taskbar at the top), right above it in a taskbar at the
+/// bottom (Windows), kept inside the screen's usable area. True when it's above the icon.
+fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) -> bool {
+    let raw_icon = rect
+        .map(|r| {
+            let p = r.position.to_physical::<f64>(1.0);
+            let z = r.size.to_physical::<f64>(1.0);
+            (p.x, p.y, z.width, z.height)
+        })
+        .filter(|(x, y, iw, ih)| {
+            x.is_finite() && y.is_finite() && iw.is_finite() && ih.is_finite() && *iw > 0.0 && *ih > 0.0
+        });
+    // The icon is in pixels of its own screen; the lookup takes pixels on Windows and points on macOS.
+    let k = tray_scale(app);
+    let (icon, monitor) = match raw_icon.and_then(|ic| {
+        app.monitor_from_point((ic.0 + ic.2 / 2.0) / k, (ic.1 + ic.3 / 2.0) / k)
+            .ok()
+            .flatten()
+            .map(|m| (ic, m))
+    }) {
+        Some((ic, m)) => {
+            #[cfg(target_os = "macos")]
+            let ic = {
+                let ratio = m.scale_factor() / k;
+                (ic.0 * ratio, ic.1 * ratio, ic.2 * ratio, ic.3 * ratio)
+            };
+            (Some(ic), Some(m))
+        }
+        // No valid tray rect on any monitor: place on the active screen (under the cursor), else primary.
+        None => {
+            let active = cursor_global(app)
+                .and_then(|(x, y)| app.monitor_from_point(x, y).ok().flatten())
+                .or_else(|| app.primary_monitor().ok().flatten())
+                .or_else(|| app.available_monitors().ok().and_then(|mut v| (!v.is_empty()).then(|| v.remove(0))));
+            (None, active)
+        }
+    };
+    let Some(m) = monitor else { return false };
+    let s = m.scale_factor();
+    let wa = m.work_area();
+    let (x, y, pw, h, above) = panel_geometry(
+        (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64),
+        s,
+        icon,
+    );
+    set_panel_size(w, pw, h, s);
     set_panel_position(w, x, y, s);
     above
 }
@@ -867,7 +1323,11 @@ fn tray_scale(app: &AppHandle) -> f64 {
         .ok()
         .flatten()
     };
-    app.tray_by_id("jarvis").and_then(|t| read(&t)).filter(|k| *k > 0.0).unwrap_or(1.0)
+    app.tray_by_id("jarvis")
+        .and_then(|t| read(&t))
+        .filter(|k| k.is_finite() && *k > 0.0)
+        .or_else(|| app.primary_monitor().ok().flatten().map(|m| m.scale_factor()).filter(|k| k.is_finite() && *k > 0.0))
+        .unwrap_or(1.0)
 }
 #[cfg(not(target_os = "macos"))]
 fn tray_scale(_app: &AppHandle) -> f64 {
@@ -898,22 +1358,24 @@ fn set_dock(app: &AppHandle, visible: bool) {
 }
 
 /// The setup guide, or (mode "chat") just its get-to-know-you chat. If it's already open, it's brought forward
-/// and told which part to show.
-fn open_onboarding(app: &AppHandle, mode: Option<&str>) {
+/// and told which part to show (or reset to step 0 when `reset == true`).
+fn open_onboarding(app: &AppHandle, mode: Option<&str>, reset: bool) {
     set_dock(app, true);
     let chat = mode == Some("chat");
     if let Some(w) = app.get_webview_window(ONBOARDING_LABEL) {
         let _ = w.show();
         let _ = w.set_focus();
         activate_app(app);
-        if chat {
+        if reset {
+            to_onboarding(app, &json!({ "kind": "reset", "step": 0 }));
+        } else if chat {
             to_onboarding(app, &json!({ "kind": "mode", "mode": "chat" }));
         }
         return;
     }
     let url = if chat { "onboarding/index.html?mode=chat" } else { "onboarding/index.html" };
     let mut b = WebviewWindowBuilder::new(app, ONBOARDING_LABEL, WebviewUrl::App(url.into()))
-        .title(if chat { "Get to know you" } else { "Welcome to Jarvis" })
+        .title(if chat { "Conhecer você" } else { "Bem-vindo ao Jarvis" })
         .inner_size(780.0, 540.0)
         .resizable(false)
         .maximizable(false)
@@ -957,20 +1419,36 @@ fn activate_app(app: &AppHandle) {
 fn activate_window(app: &AppHandle, label: &str) {
     #[cfg(target_os = "macos")]
     {
-        let ptr = app.get_webview_window(label).and_then(|w| w.ns_window().ok()).map(|p| p as usize);
+        let app2 = app.clone();
+        let label = label.to_owned();
         let _ = app.run_on_main_thread(move || unsafe {
             use objc2::runtime::{AnyObject, Bool};
             use objc2::{class, msg_send};
-            if let Some(p) = ptr {
-                let win = p as *mut AnyObject;
-                let _: () = msg_send![win, orderFrontRegardless];
-                let _: () = msg_send![win, makeKeyWindow];
-            }
             let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
+            if let Some(p) = app2.get_webview_window(&label).and_then(|w| w.ns_window().ok()) {
+                let win = p as *mut AnyObject;
+                let _: () = msg_send![win, orderFrontRegardless];
+                let _: () = msg_send![win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+            }
         });
     }
     let _ = (app, label);
+}
+
+/// Reopening Jarvis (Applications, Spotlight, Launchpad, Dock, or a plain second launch on macOS):
+/// if the setup guide is open and visible, focus it; otherwise open the Settings panel.
+fn reopen_app(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(ONBOARDING_LABEL) {
+        if w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            activate_app(app);
+            return;
+        }
+    }
+    show_panel(app, None, false);
 }
 
 // ---------- overlays ----------
@@ -1562,8 +2040,8 @@ fn fallback_menu(app: &AppHandle, status: &str) {
     set_menu(app, &[
         json!({ "id": "status", "label": status, "enabled": false }),
         json!({ "sep": true }),
-        json!({ "id": "restart", "label": "Restart Jarvis" }),
-        json!({ "id": "quit", "label": "Quit Jarvis" }),
+        json!({ "id": "restart", "label": "Reiniciar o Jarvis" }),
+        json!({ "id": "quit", "label": "Sair do Jarvis" }),
     ]);
 }
 
@@ -1784,7 +2262,11 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 to_onboarding(app, m);
             }
         }
-        Some("onboarding") => open_onboarding(app, msg.get("mode").and_then(Value::as_str)),
+        Some("onboarding") => open_onboarding(
+            app,
+            msg.get("mode").and_then(Value::as_str),
+            msg.get("reset").and_then(Value::as_bool) == Some(true),
+        ),
         Some("keybinds") => {
             for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list")] {
                 if let Some(accel) = msg.get(which).and_then(Value::as_str) {
@@ -1837,6 +2319,19 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Jarvis is answering or speaking: the wake word waits, so it can't wake itself.
         Some("wake_hold") => to_voice(app, &json!({ "cmd": "wake_hold", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
+        // On-device natural question detection in standby ("Quanto é 12 + 5?").
+        Some("wake_question") => to_voice(app, &json!({ "cmd": "wake_question", "on": msg.get("on").and_then(Value::as_bool).unwrap_or(true) })),
+        // Standalone RNNoise neural noise filter update (also forwarded via voice_config).
+        Some("rnnoise") => {
+            let mut cmd = json!({ "cmd": "rnnoise" });
+            if let Some(on) = msg.get("on").and_then(Value::as_bool) {
+                cmd["on"] = json!(on);
+            }
+            if let Some(th) = msg.get("threshold").and_then(Value::as_f64) {
+                cmd["threshold"] = json!(th);
+            }
+            to_voice(app, &cmd);
+        }
         // Esc while it's listening: drop the take.
         Some("listen_cancel") => to_voice(app, &json!({ "cmd": "cancel" })),
         // Notch mode: the capsule at the notch shows the listening, so the pill by the cursor stays off.
@@ -1867,6 +2362,16 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // Live mode: the chord's tap opens or hangs up a Gemini Live call (macOS helper only).
                 let live = msg.get("live").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "live_mode", "on": live }));
+                // RNNoise neural noise suppression + VAD gate (default on, threshold 0.65).
+                let rnnoise = msg.get("rnnoise").and_then(Value::as_bool).unwrap_or(true);
+                let mut rn_cmd = json!({ "cmd": "rnnoise", "on": rnnoise });
+                if let Some(th) = msg.get("rnnoiseThreshold").and_then(Value::as_f64) {
+                    rn_cmd["threshold"] = json!(th);
+                }
+                to_voice(app, &rn_cmd);
+                // On-device natural question detection in standby (default on).
+                let wake_q = msg.get("wakeQuestion").and_then(Value::as_bool).unwrap_or(true);
+                to_voice(app, &json!({ "cmd": "wake_question", "on": wake_q }));
             } else {
                 stop_voice(app);
             }
@@ -1896,15 +2401,16 @@ fn cli_action(args: &[String]) -> Option<&'static str> {
     args.iter().skip(1).find_map(|a| ACTIONS.into_iter().find(|f| a.strip_prefix("--") == Some(*f)))
 }
 
-/// A second launch quit and handed its arguments over (the single-instance plugin). A plain one summons the
-/// Jarvis and, on Windows and Linux, opens the panel: Windows 11 hides a new tray icon behind the ^ arrow and many
-/// Linux desktops show none, so opening Jarvis again from the Start menu or the app list is the way in.
+/// A second launch quit and handed its arguments over (the single-instance plugin). A plain one opens the
+/// Settings panel (or brings the setup guide forward on macOS if it's already visible) so clicking Jarvis from
+/// Applications, Spotlight, Launchpad, Dock, Start menu or the app list always gives a clear way in.
 fn second_launch(app: &AppHandle, args: &[String]) {
     match cli_action(args) {
         Some("summon") => to_overlays(app, &json!({ "kind": "summon" })),
         Some("panel") => show_panel(app, None, false),
         // The sidecar's to do: it knows whether voice is on and ready, and owns the ask bubble and the list.
         Some(action) => to_sidecar(app, &json!({ "type": "cli", "action": action })),
+        None if cfg!(target_os = "macos") => reopen_app(app),
         None if cfg!(target_os = "linux") => show_panel(app, None, false),
         None if cfg!(windows) => {
             to_overlays(app, &json!({ "kind": "summon" }));
@@ -1932,7 +2438,7 @@ fn main() {
         .manage(HighlightChord(Mutex::new(vec!["control".into(), "command".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_reset, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => app.exit(0),
             "restart" => spawn_sidecar(app),
@@ -1946,8 +2452,8 @@ fn main() {
                 app.set_menu(Menu::default(app.handle())?)?;
             }
 
-            let starting = MenuItem::with_id(app, "status", "Starting Jarvis…", false, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit Jarvis", true, None::<&str>)?;
+            let starting = MenuItem::with_id(app, "status", "Iniciando o Jarvis…", false, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Sair do Jarvis", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&starting, &quit])?;
             // Left click opens the panel; right click shows the short menu.
             let mut tray = TrayIconBuilder::with_id("jarvis")
@@ -1961,13 +2467,16 @@ fn main() {
                 });
             #[cfg(target_os = "macos")]
             {
+                seed_macos_tray_position();
                 tray = tray.icon(tray_image()).icon_as_template(true);
             }
             #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.build(app)?;
+            let built_tray = tray.build(app)?;
+            #[cfg(target_os = "macos")]
+            bind_macos_tray_autosave(&built_tray);
 
             init_hotkeys(app.handle());
             if let Err(e) = set_hotkey(0, "Control+Alt+KeyS") {
@@ -1990,9 +2499,17 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to run Jarvis")
-        .run(|_, e| {
-            if matches!(e, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
-                sidecar::QUITTING.store(true, Ordering::SeqCst);
+        .run(|app, e| {
+            let _ = app;
+            match e {
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    sidecar::QUITTING.store(true, Ordering::SeqCst);
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    reopen_app(app);
+                }
+                _ => {}
             }
         });
 }
@@ -2089,5 +2606,81 @@ mod tests {
         assert_eq!(data_root(&home), home.join("Jarvis"));
         assert!(home.join("Roamies").exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn panel_geometry_stays_visible_with_or_without_a_tray_rect() {
+        // Retina macOS primary screen (1512x982 logical -> 3024x1964 physical; work area below 37pt menu bar).
+        let wa = (0.0, 74.0, 3024.0, 1890.0);
+        let (x, y, pw, h, above) = panel_geometry(wa, 2.0, None);
+        assert!(!above);
+        assert_eq!((pw, h), (PANEL_W * 2.0, PANEL_H * 2.0));
+        assert!(x >= wa.0 && x + pw <= wa.0 + wa.2, "x inside usable width");
+        assert!(y >= wa.1 && y + h <= wa.1 + wa.3, "y inside usable height");
+
+        // Degenerate 0x0 tray rect behaves identically to None (e.g. menu bar icon hidden behind notch).
+        assert_eq!(panel_geometry(wa, 2.0, Some((0.0, 0.0, 0.0, 0.0))), (x, y, pw, h, above));
+
+        // Secondary monitor with negative / non-zero work area origin.
+        let side = (3024.0, 48.0, 1920.0, 1032.0);
+        let (sx, sy, spw, sh, sabove) = panel_geometry(side, 1.0, None);
+        assert!(!sabove);
+        assert!(sx >= side.0 && sx + spw <= side.0 + side.2);
+        assert!(sy >= side.1 && sy + sh <= side.1 + side.3);
+
+        // Top menu bar icon anchors the panel underneath, clamped to the right margin.
+        let (tx, ty, tpw, th, tabove) = panel_geometry(wa, 2.0, Some((2960.0, 0.0, 44.0, 74.0)));
+        assert!(!tabove);
+        assert!(tx + tpw <= wa.0 + wa.2 - 16.0 + 0.1);
+        assert!(ty >= wa.1);
+        assert!(ty + th <= wa.1 + wa.3);
+
+        // Bottom taskbar icon opens upward above the icon.
+        let win = (0.0, 0.0, 1920.0, 1032.0);
+        let (bx, by, bpw, bh, babove) = panel_geometry(win, 1.0, Some((1700.0, 1032.0, 32.0, 48.0)));
+        assert!(babove);
+        assert!(bx >= win.0 && bx + bpw <= win.0 + win.2);
+        assert!(by >= win.1 && by + bh <= win.1 + win.3);
+    }
+
+    #[test]
+    fn permission_merging_prefers_granted_across_in_process_and_helper() {
+        assert_eq!(merge_perm_state(Some("granted"), Some("unknown")), "granted");
+        assert_eq!(merge_perm_state(Some("unknown"), Some("granted")), "granted");
+        assert_eq!(merge_perm_state(Some("granted"), Some("denied")), "granted");
+        assert_eq!(merge_perm_state(Some("denied"), Some("granted")), "granted");
+        assert_eq!(merge_perm_state(Some("denied"), Some("unknown")), "denied");
+        assert_eq!(merge_perm_state(Some("unknown"), Some("denied")), "denied");
+        assert_eq!(merge_perm_state(Some("unknown"), Some("unknown")), "unknown");
+        assert_eq!(merge_perm_state(None, None), "unknown");
+        assert_eq!(av_auth_status_str(3), Some("granted"));
+        assert_eq!(av_auth_status_str(2), Some("denied"));
+        assert_eq!(av_auth_status_str(1), Some("denied"));
+        assert_eq!(av_auth_status_str(0), Some("unknown"));
+        assert_eq!(av_auth_status_str(99), None);
+    }
+
+    #[test]
+    fn tcc_reset_maps_only_known_kinds_and_guide_lang_defaults_pt_br() {
+        assert_eq!(tcc_service_for_kind("screen"), Some("ScreenCapture"));
+        assert_eq!(tcc_service_for_kind("accessibility"), Some("Accessibility"));
+        assert_eq!(tcc_service_for_kind("mic"), Some("Microphone"));
+        for bad in ["", "all", "All", "speech", "ScreenCapture", "screen; rm -rf /"] {
+            assert_eq!(tcc_service_for_kind(bad), None, "must reject {bad:?}");
+        }
+        assert_eq!(normalize_guide_lang(None), "pt-BR");
+        assert_eq!(normalize_guide_lang(Some("".into())), "pt-BR");
+        assert_eq!(normalize_guide_lang(Some("   ".into())), "pt-BR");
+        assert_eq!(normalize_guide_lang(Some("en".into())), "en");
+        assert_eq!(normalize_guide_lang(Some("pt-BR".into())), "pt-BR");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_process_macos_tcc_probes_run_safely_without_crashing() {
+        let _ax = in_process_accessibility(false);
+        let _scr = in_process_screen(false);
+        let mic = in_process_mic();
+        assert!(matches!(mic, Some("granted" | "denied" | "unknown")));
     }
 }

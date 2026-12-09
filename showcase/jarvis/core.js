@@ -720,11 +720,12 @@
       const canvas = document.createElement('canvas');
       canvas.tabIndex = 0;
       canvas.setAttribute('role', 'img');
-      canvas.setAttribute('aria-label', `${def.label}. Click to boop, drag to fling.`);
+      const tr = (s) => (window.JarvisI18n ? window.JarvisI18n.tr(s) : s);
+      canvas.setAttribute('aria-label', tr(`${def.label}. Click to boop, drag to fling.`));
       const btn = document.createElement('button');
       btn.className = 'expand';
       btn.type = 'button';
-      btn.setAttribute('aria-label', `Fullscreen ${def.label}`);
+      btn.setAttribute('aria-label', tr(`Fullscreen ${def.label}`));
       btn.setAttribute('aria-pressed', 'false');
       btn.innerHTML = ICON.expand + ICON.collapse;
       tile.append(canvas, btn);

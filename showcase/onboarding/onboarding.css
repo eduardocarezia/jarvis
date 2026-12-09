@@ -116,15 +116,23 @@ body {
 .panel { display: flex; flex-direction: column; padding: 46px 30px 22px 10px; min-width: 0; }
 
 /* ---------- progress: the LED bar is the only step indicator ---------- */
-.top { display: flex; align-items: center; margin-bottom: 22px; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .progress { display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.lang-toggle { display: inline-flex; gap: 4px; flex: none; }
+.lang-btn {
+  appearance: none; border: 0; cursor: pointer; padding: 3px 7px;
+  font: 700 10px/1.2 var(--mono); font-stretch: 87.5%; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--ink-3); --bc: var(--line); --fill: var(--panel);
+}
+.lang-btn:hover { color: var(--ink); --bc: var(--line-hi); }
+.lang-btn[aria-checked="true"] { color: var(--accent); --bc: var(--accent); --fill: #0a2a28; }
 .progress li { width: 22px; height: 6px; background: #14302f; transition: background-color .3s var(--ease), box-shadow .3s var(--ease); }
 .progress li.done { background: #2fae9b; }
 .progress li[aria-current="step"] { background: var(--accent); box-shadow: 0 0 8px rgba(120, 255, 226, 0.75); }
 
 /* ---------- steps ---------- */
-/* The right padding keeps the scrollbar, when there is one, clear of the text. */
-.step { flex: 1; min-height: 0; overflow-y: auto; padding-inline-end: 10px; animation: step-in .32s var(--ease); }
+/* Top padding keeps tall Doto glyphs and glow clear of the scrollport edge; right padding keeps the scrollbar clear. */
+.step { flex: 1; min-height: 0; overflow-y: auto; padding-top: 6px; padding-inline-end: 10px; animation: step-in .32s var(--ease); }
 
 /* ---------- scrollbars: a thin LED bar, square, in its own lane, never over the text ---------- */
 :root { --sb: 8px; }
@@ -147,7 +155,7 @@ body {
 @keyframes reveal-out { to { opacity: 0; transform: translateY(-4px); } }
 @media (prefers-reduced-motion: reduce) { .appear, .vanish { animation: none; } }
 h1 {
-  margin: 0 0 10px; font: 900 32px/1.05 var(--display); letter-spacing: 0.01em; color: var(--ink);
+  margin: 0 0 10px; font: 900 32px/1.15 var(--display); letter-spacing: 0.01em; color: var(--ink);
   text-shadow: 0 0 14px rgba(120, 255, 226, 0.35);
 }
 /* Headings get focus programmatically so screen readers announce each step; never draw a ring there. */
@@ -196,6 +204,7 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .row.focus { --bc: var(--line-hi); }
 .row.granted { --bc: #24675f; }
 .row p { margin: 1px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row p.wrap { white-space: normal; overflow: visible; text-overflow: clip; }
 .status {
   display: inline-flex; align-items: center; gap: 8px; white-space: nowrap;
   font: 700 11px/1.2 var(--mono); font-stretch: 87.5%; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
@@ -253,6 +262,33 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .prov[aria-pressed="true"], .prov[aria-checked="true"], .prov[aria-expanded="true"] { --bc: var(--accent); }
 .prov[aria-checked="true"] small { color: var(--accent); }
 
+/* Antigravity local card (primary full-width tile on Classic, plus inline model picker & Live 1-click switch). */
+#step-ai .lead { margin-bottom: 12px; }
+.prov.agy-card { grid-column: 1 / -1; }
+.prov.agy-card.ready { --bc: var(--line-hot); }
+.agy-head { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.agy-badge {
+  display: inline-block; padding: 1px 6px;
+  font: 700 10px/1.3 var(--mono); font-stretch: 87.5%; letter-spacing: 0.04em;
+  color: var(--accent); background: rgba(120, 255, 226, 0.12); border: 1px solid rgba(120, 255, 226, 0.35);
+}
+.agy-row { margin: -4px 0 12px; }
+.agy-row .field { flex: 0 1 260px; }
+.agy-offline { display: flex; align-items: center; gap: 12px; margin: -4px 0 12px; }
+.agy-offline[hidden] { display: none; }
+.agy-offline .btn { padding: 7px 12px; }
+.live-agy-box { display: grid; gap: 12px; margin-bottom: 8px; }
+.live-agy-box[hidden] { display: none; }
+.live-agy-box .row { padding-block: 8px; }
+.live-agy-box .live-audio-row { grid-template-columns: minmax(0, 1fr); padding: 10px 14px; }
+.live-agy-box .live-audio-row .chord { padding: 4px; }
+.live-agy-box .live-audio-row .cap { height: 26px; min-width: 0; padding: 0 9px 2px; font-size: 11px; }
+.live-agy-voice-row { margin: 0; }
+.prov.live-prov { align-items: start; }
+.prov.live-prov small { line-height: 1.38; }
+#macos-note { margin: -4px 0 12px; }
+#macos-note[hidden] { display: none; }
+
 .inline { margin: 4px 0 8px; }
 .inline label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--ink-2); }
 /* A field's label with its "Get a key" link at the far end, on one baseline. */
@@ -265,6 +301,7 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .tts-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; font-size: 12px; color: var(--ink-2); }
 .tts-row[hidden] { display: none; }
 .tts-row .field { flex: 0 1 230px; }
+.tts-row .dd-host { flex: 0 1 300px; min-width: 0; }
 .tts-row .bad { color: var(--danger); }
 .tts-row .link { flex: none; padding: 0; }
 select {
@@ -444,8 +481,72 @@ input:focus-visible { outline: none; }
 /* Held down: the thick bottom edge goes (the key sinks) and it lights up, like the real keys while drawing. */
 .pen-keys.down .cap { --bc: var(--accent); --fill: #0e3a36; --bw: 2px; transform: translateY(2px); color: var(--accent); filter: drop-shadow(0 0 5px rgba(120, 255, 226, 0.55)); }
 
+/* ---------- custom in-app Jarvis pixel dropdown (voices) ---------- */
+.dd-host, .dd-wrap { position: relative; min-width: 0; width: 100%; }
+.dd-bar { display: flex; align-items: stretch; gap: 6px; min-width: 0; width: 100%; }
+.dd-trigger {
+  appearance: none; border: 0; cursor: pointer; flex: 1 1 auto; min-width: 0;
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 12px; text-align: left;
+  --bc: var(--line-hi); --fill: #061719; color: var(--ink);
+  font: 500 12px/1.25 var(--mono); font-stretch: 87.5%;
+}
+.dd-trigger:hover { --bc: var(--line-hot); }
+.dd-trigger[aria-expanded="true"] { --bc: var(--accent); --fill: #0a2a28; }
+.dd-val { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
+.dd-name { font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dd-style { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dd-live-badge {
+  display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 1px 5px;
+  font: 700 9.5px/1.2 var(--mono); font-stretch: 87.5%; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--accent); background: rgba(120, 255, 226, 0.12); border: 1px solid rgba(120, 255, 226, 0.32);
+  white-space: nowrap;
+}
+.dd-live-badge.bad { color: var(--danger); background: rgba(255, 180, 168, 0.12); border-color: rgba(255, 180, 168, 0.35); }
+.dd-live-badge .led { width: 6px; height: 6px; }
+.dd-live-badge[hidden] { display: none; }
+.dd-chev {
+  flex: none; width: 10px; height: 6px; display: inline-block;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2zM4 4h2v2H4zM6 2h2v2H6zM8 0h2v2H8z' fill='%23b4d8d1'/%3E%3C/svg%3E") no-repeat center;
+  transition: transform 120ms steps(2, end);
+}
+.dd-trigger[aria-expanded="true"] .dd-chev { transform: rotate(180deg); }
+.dd-preview-btn {
+  flex: none; display: inline-flex; align-items: center; gap: 5px;
+  padding: 7px 10px; font-size: 11px; line-height: 1.2; white-space: nowrap;
+}
+.dd-preview-btn.active { --bc: var(--accent); --fill: #0a2a28; color: var(--accent); }
+.dd-menu {
+  position: fixed; z-index: 80; min-width: 220px; padding: 4px;
+  --bc: var(--accent); --fill: #05181a; --bw: 2px;
+  filter: drop-shadow(0 10px 22px rgba(0, 0, 0, 0.72));
+}
+.dd-menu[hidden] { display: none; }
+.dd-menu.open { animation: dd-pop 110ms steps(3, end) both; }
+@keyframes dd-pop { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+.dd-scroll { max-height: 230px; overflow-y: auto; overscroll-behavior: contain; display: grid; gap: 1px; padding: 2px; }
+.dd-opt {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 6px 8px; cursor: pointer;
+  color: var(--ink-2); font: 500 12px/1.25 var(--mono); font-stretch: 87.5%; text-align: left;
+  transition: background-color 80ms steps(2, end), color 80ms steps(2, end);
+}
+.dd-opt:hover, .dd-opt.hi { background: rgba(120, 255, 226, 0.11); color: var(--ink); }
+.dd-opt[aria-selected="true"] { background: #0a2d2b; color: var(--accent); }
+.dd-opt[aria-selected="true"] .dd-opt-name { font-weight: 700; color: var(--accent); }
+.dd-opt .led { width: 6px; height: 6px; }
+.dd-opt-text { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
+.dd-opt-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: inherit; }
+.dd-opt-style { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dd-opt-play {
+  appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-3); cursor: pointer;
+  flex: none; width: 22px; height: 22px; display: inline-grid; place-items: center; padding: 0;
+  font: 700 10px/1 var(--mono);
+}
+.dd-opt:hover .dd-opt-play, .dd-opt.hi .dd-opt-play, .dd-opt[aria-selected="true"] .dd-opt-play { color: var(--accent); border-color: rgba(120, 255, 226, 0.25); }
+.dd-opt-play:hover { background: rgba(120, 255, 226, 0.18); border-color: var(--accent); color: var(--ink); }
+.dd-opt-play.playing, .dd-opt-play.loading { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
 @media (prefers-reduced-motion: reduce) {
   .pen-demo .stroke.snapped .ink { animation: none; }
-  .step, .mb-me, .summon.recording .caps, .led.busy { animation: none; }
-  .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i, .pen-keys .cap { transition: none; }
+  .step, .mb-me, .summon.recording .caps, .led.busy, .dd-menu.open { animation: none; }
+  .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i, .pen-keys .cap, .dd-chev, .dd-opt { transition: none; }
 }

@@ -10,6 +10,34 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+fn build_rnnoise(manifest_dir: &std::path::Path, target: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=rnnoise-ffi/src");
+    println!("cargo:rerun-if-changed=rnnoise-ffi/Cargo.toml");
+    println!("cargo:rerun-if-changed=rnnoise-ffi/rnnoise_bridge.h");
+    let crate_dir = manifest_dir.join("rnnoise-ffi");
+    let manifest = crate_dir.join("Cargo.toml");
+    let target_dir = crate_dir.join("target");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let status = Command::new(cargo)
+        .args(["build", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--target", target, "--target-dir"])
+        .arg(&target_dir)
+        .env("MACOSX_DEPLOYMENT_TARGET", "11.0")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .status()
+        .expect("cargo not found while building rnnoise-ffi");
+    assert!(status.success(), "building rnnoise-ffi staticlib failed");
+    let header = crate_dir.join("rnnoise_bridge.h");
+    let lib = target_dir.join(target).join("release").join("libjarvis_rnnoise.a");
+    assert!(lib.is_file(), "expected rnnoise staticlib at {}", lib.display());
+    (header, lib)
+}
+
+#[cfg(target_os = "macos")]
 fn build_swift_helper(name: &str) {
     use std::path::PathBuf;
     use std::process::Command;
@@ -17,13 +45,23 @@ fn build_swift_helper(name: &str) {
     println!("cargo:rerun-if-changed=shared");
     let target = std::env::var("TARGET").expect("cargo sets TARGET");
     let arch = if target.starts_with("aarch64") { "arm64" } else { "x86_64" };
-    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets this")).join("binaries");
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets this"));
+    let dir = manifest_dir.join("binaries");
     std::fs::create_dir_all(&dir).expect("create binaries dir");
     let out = dir.join(format!("jarvis-{name}-{target}"));
-    let status = Command::new("swiftc")
-        .args(["-O", "-swift-version", "5", "-target", &format!("{arch}-apple-macos11.0")])
+    let mut cmd = Command::new("swiftc");
+    cmd.args(["-O", "-swift-version", "5", "-target", &format!("{arch}-apple-macos11.0")])
         // Newer than macOS 11: loaded only where it exists (used behind #available).
-        .args(["-Xlinker", "-weak_framework", "-Xlinker", "ScreenCaptureKit", "-o"])
+        .args(["-Xlinker", "-weak_framework", "-Xlinker", "ScreenCaptureKit"]);
+    if name == "voice" {
+        let (header, lib) = build_rnnoise(&manifest_dir, &target);
+        cmd.arg("-import-objc-header")
+            .arg(&header)
+            .arg(&lib)
+            .args(["-Xlinker", "-dead_strip"]);
+    }
+    let status = cmd
+        .arg("-o")
         .arg(&out)
         .args(sources(name))
         .status()

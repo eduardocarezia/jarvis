@@ -6,14 +6,20 @@
 //      {t:'creds', id} {t:'finish', result} {t:'end', ok, error?}
 import { Agent } from '@kenkaiiii/gg-agent';
 import { pointScale, registerRuntimeModels } from '@kenkaiiii/gg-core';
+import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { AntigravityAgent } from './antigravity.mjs';
 import { ClaudeCodeAgent } from './claudecode.mjs';
 import { CodexAgent } from './codex.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
-import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
+import { agentSystem, checkFinish, steersAfterTurn, synthesizeFinish, toolsFor } from './agents.mjs';
+import { envTimeZone, formatWhen } from './timezone.mjs';
+
+const TZ = envTimeZone(process.env);
+process.env.TZ = TZ;
 
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
 console.log = console.info = (...a) => console.error(...a);
@@ -36,7 +42,7 @@ let allow = true, agent = null, route = 'api', started = false;
 const queued = [];
 function steer(text) {
   const t = `(Message from the user while you work: ${text})`;
-  // The API route takes it mid-run; Claude Code and Codex get it as the next turn.
+  // The API route takes it mid-run; Claude Code, Codex and Antigravity get it as the next turn.
   if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: t });
   else queued.push(t);
 }
@@ -71,7 +77,7 @@ async function run({ agent: a, model: md, content }) {
   let result = null;
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
-    allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
+    allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => formatWhen(ms, { timeZone: TZ }),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
@@ -107,7 +113,7 @@ async function run({ agent: a, model: md, content }) {
   const ctl = new AbortController();
   const budget = (md.budget ?? 100_000) * 3.6;
   const common = {
-    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? 80,
+    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns, timeZone: TZ, native: route === 'antigravity', workdir: a.workdir || null, project: a.project || null }), tools, maxTurns: a.maxTurns ?? 80,
     thinking: md.thinking ?? undefined, signal: ctl.signal, priorMessages: [], transformContext: (msgs) => trimRun(msgs, budget),
   };
   const Fake = process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;
@@ -118,6 +124,23 @@ async function run({ agent: a, model: md, content }) {
   // allowed (checked again for every turn, so turning actions off mid-run reaches the next one); researchers and
   // operators stay read-only.
   else if (route === 'codex') agent = new CodexAgent({ ...common, codex: md.codex, cwd: a.dir, write: () => allow && (a.type === 'maker' || a.type === 'organizer') });
+  // Antigravity runs headless via the local `agy` CLI with its own native tools, skills and MCP servers (antigravity.mjs).
+  // write() is checked each turn: allowActions=true permits native execution; allowActions=false keeps it read-only.
+  else if (route === 'antigravity') {
+    const validWorkdir = typeof a.workdir === 'string' && a.workdir.trim() && (() => { try { return fs.statSync(a.workdir).isDirectory(); } catch { return false; } })() ? a.workdir : null;
+    const effectiveCwd = validWorkdir || a.dir;
+    agent = new AntigravityAgent({
+      ...common,
+      agy: md.agy,
+      cwd: effectiveCwd,
+      timeZone: TZ,
+      ...(validWorkdir && validWorkdir !== a.dir ? { addDirs: [a.dir] } : {}),
+      ...(a.conversationId ? { conversationId: a.conversationId } : {}),
+      write: () => allow,
+      onResume: (id) => { const clean = String(id ?? '').trim().slice(0, 120); if (clean) send({ t: 'conversation', id: clean }); },
+      onPlan: (text) => { const line = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 60); if (line) send({ t: 'plan', text: line }); },
+    });
+  }
   else {
     agent = new Agent({
       ...common, provider: md.provider, maxTurnExtensions: 0, baseUrl: md.baseUrl, transportSessionId: a.id ? `jarvis-agent-${a.id}` : undefined,
@@ -129,23 +152,42 @@ async function run({ agent: a, model: md, content }) {
     });
   }
 
-  let lastTick = 0, outOfTurns = false;
+  let lastTick = 0, outOfTurns = false, lastText = '';
   const tick = () => { const n = Date.now(); if (n - lastTick > 5000) { lastTick = n; send({ t: 'tick' }); } };
   const once = async (input) => {
+    let turnText = '', fresh = false;
     for await (const e of agentEvents(agent.prompt(input))) {
-      if (e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'toolcall_delta') tick();
-      else if (e.type === 'tool_call_start') send({ t: 'tool', name: e.name });
-      else if (e.type === 'tool_call_end') tick();
-      else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
-      else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
+      if (e.type === 'text_delta') {
+        tick();
+        if (e.text) {
+          if (fresh) { turnText = ''; fresh = false; }
+          turnText += e.text;
+        }
+      }
+      else if (e.type === 'thinking_delta' || e.type === 'toolcall_delta') tick();
+      else if (e.type === 'tool_call_start') { fresh = true; send({ t: 'tool', name: e.name }); }
+      else if (e.type === 'tool_call_end') { fresh = true; tick(); }
+      else if (e.type === 'server_tool_call') { fresh = true; send({ t: 'tool', name: 'web_search' }); }
+      else if (e.type === 'turn_end') {
+        fresh = true;
+        const u = e.usage ?? {};
+        send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } });
+      }
       else if (e.type === 'max_turns') outOfTurns = true;
       else if (e.type === 'error') throw e.error;
     }
+    const final = typeof agent.lastText === 'string' && agent.lastText.trim() ? agent.lastText : turnText;
+    if (final.trim()) lastText = final;
   };
   await once(content);
-  // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn.
+  // Claude Code, Codex and Antigravity have no mid-run steering: what was said meanwhile is the next turn.
   while (queued.length && !outOfTurns) await once(queued.splice(0).join('\n'));
-  if (!result && !outOfTurns) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
+  if (!result && !outOfTurns && route !== 'antigravity') await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
+  // Antigravity runs natively without Jarvis's MCP finish tool: synthesize a valid finish payload from its final response/files.
+  if (!result && route === 'antigravity') {
+    result = synthesizeFinish({ text: lastText, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns });
+    if (result) send({ t: 'finish', result });
+  }
   if (result) return end(true);
   end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result');
 }

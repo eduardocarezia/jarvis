@@ -38,6 +38,14 @@ pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 static CRASHES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 const BACKOFF_SECS: [u64; 3] = [1, 3, 10];
+const DEFAULT_TIME_ZONE: &str = "America/Sao_Paulo";
+
+fn resolve_sidecar_tz(override_tz: Option<&str>) -> String {
+    match override_tz.map(str::trim) {
+        Some(tz) if !tz.is_empty() => tz.to_string(),
+        _ => DEFAULT_TIME_ZONE.to_string(),
+    }
+}
 
 pub(crate) fn spawn_sidecar(app: &AppHandle) {
     let Some(node) = find_node() else {
@@ -53,6 +61,7 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
     let mut cmd = Command::new(node);
     hide_console(&mut cmd);
     cmd.arg(&script)
+        .env("TZ", resolve_sidecar_tz(std::env::var("JARVIS_TIME_ZONE").ok().as_deref()))
         .env("JARVIS_VERSION", app.package_info().version.to_string())
         .env("JARVIS_HANDS", helper_binary("jarvis-hands").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
         .stdin(Stdio::piped())
@@ -128,11 +137,25 @@ fn end_orphans(pid: u32, status: Option<std::process::ExitStatus>) {
     let _ = (pid, status);
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn resolve_sidecar_tz_defaults_to_brasilia() {
+        assert_eq!(resolve_sidecar_tz(None), "America/Sao_Paulo");
+        assert_eq!(resolve_sidecar_tz(Some("")), "America/Sao_Paulo");
+        assert_eq!(resolve_sidecar_tz(Some("   \t\n ")), "America/Sao_Paulo");
+    }
+
+    #[test]
+    fn resolve_sidecar_tz_accepts_trimmed_override() {
+        assert_eq!(resolve_sidecar_tz(Some("America/Recife")), "America/Recife");
+        assert_eq!(resolve_sidecar_tz(Some("  America/New_York \n")), "America/New_York");
+    }
+
     // A stand-in sidecar starts a long child (like Claude Code), then is killed outright: the child must not outlive it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_sidecar_killed_outright_takes_its_children_with_it() {
         let mut cmd = Command::new("sh");
@@ -151,6 +174,7 @@ mod tests {
         assert!(!alive(), "the sidecar's child was left running");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_normal_exit_leaves_the_group_alone() {
         let mut cmd = Command::new("sh");

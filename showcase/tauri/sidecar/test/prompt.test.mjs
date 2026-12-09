@@ -177,3 +177,14 @@ assert.match(side, /A skill never stands in for a built-in tool: a request to dr
 assert.match(side, /use_skill returns the whole skill: never read its SKILL\.md again with read_file/, 'no second read of a skill');
 assert.match(tools, /This is the whole skill: don\\?'t read its SKILL\.md with read_file\./, 'use_skill says it returns everything');
 console.log('prompt rules for sends and skills ok');
+
+// Default timezone wiring: Brasília (America/Sao_Paulo) via timezone.mjs across prompts, Live sessions, and panel.
+assert.match(side, /const TZ = envTimeZone\(process\.env\);\s*process\.env\.TZ = TZ;/, 'sidekick initializes TZ from envTimeZone and exports process.env.TZ');
+assert.match(side, /Their time zone is \$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\}: ALWAYS answer date and time questions in \$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\} \(never UTC\)/, 'stablePrompt requires timeZoneLabel(TZ) and forbids UTC');
+assert.match(side, /Context: \$\{userName\}'s time zone is \$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\}\. Always answer date and time questions in \$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\}, never UTC\./, 'antigravityChatSystem requires timeZoneLabel(TZ) and forbids UTC');
+assert.match(liveLine, /- Local time: \$\{stampNow\(\)\} \(\$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\}\)\. Always report dates and times in \$\{timeZoneLabel\(TZ, \{ isEn: true \}\)\}, never UTC\./, 'LIVE_VOICE_LINE stays one line and enforces timeZoneLabel(TZ), never UTC');
+assert.match(side, /createAntigravityLivePool\(\{[^}]*timeZone: TZ,/, 'createAntigravityLivePool receives timeZone: TZ');
+assert.match(side, /createAntigravityLive\(\{[^}]*timeZone: TZ,/, 'createAntigravityLive receives timeZone: TZ');
+assert.match(side, /createLiveBrain\(\{[^}]*timeZone: TZ \}\)/, 'createLiveBrain receives timeZone: TZ');
+assert.match(side, /case 'status':[\s\S]{0,400}timeZone: TZ,/, 'control status reports timeZone: TZ');
+console.log('prompt (timezone wiring) tests: passed');
