@@ -201,7 +201,7 @@ const spawnedPids = new Set();
 try {
   // ---------- 1. Pure helpers ----------
   {
-    assert.equal(DEFAULT_JARVIS_REPO, '/Users/eduardocarezia/Applications/Apps/jarvis-antigravity');
+    assert.equal(DEFAULT_JARVIS_REPO, '/Users/eduardocarezia/Applications/Apps/jarvis');
     assert.equal(PENDING_UPDATE_FILE, 'pending-update-report.json');
 
     const p1 = parseSummaryLines('Done!\n**SUMMARY_PT:** melhorei o filtro de ruído.\n- SUMMARY_EN: improved noise gate!', 'fallback');

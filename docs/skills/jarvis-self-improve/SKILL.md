@@ -1,6 +1,6 @@
 ---
 name: jarvis-self-improve
-description: Autonomous Jarvis self-improvement (jarvis-antigravity) via Antigravity Swarm, mandatory test gates, Jarvis Self-Signed build, and detached hot-swap rollback; also governs routing to other projects.
+description: Autonomous Jarvis self-improvement (jarvis) via Antigravity Swarm, mandatory test gates, Jarvis Self-Signed build, and detached hot-swap rollback; also governs routing to other projects.
 ---
 
 # Jarvis Self-Improvement & Smart Project Routing
@@ -24,7 +24,7 @@ Always distinguish between improving Jarvis itself and working on another projec
 
 ## 2. Repository Architecture & Hard Invariants
 
-- **Repository**: `/Users/eduardocarezia/Applications/Apps/jarvis-antigravity`
+- **Repository**: `/Users/eduardocarezia/Applications/Apps/jarvis`
 - **Node 24 PATH**: `PATH="/Users/eduardocarezia/.nvm/versions/node/v24.13.0/bin:$PATH"`
 - **Rust PATH**: `PATH="/Users/eduardocarezia/.nvm/versions/node/v24.13.0/bin:$HOME/.cargo/bin:$PATH"`
 - **Components**:
@@ -48,7 +48,7 @@ Always distinguish between improving Jarvis itself and working on another projec
 5. **No Direct `/Applications/Jarvis.app` Edits**:
    - During the code-change phase, do NOT run `./build.sh` or replace `/Applications/Jarvis.app`. The pipeline runs the mandatory verification gate, signed release build, and detached hot-swap automatically after edits finish.
 
-## 3. Clean Swarm Usage Inside `jarvis-antigravity`
+## 3. Clean Swarm Usage Inside `jarvis`
 
 - For small single-file fixes: edit directly, add a targeted test, and run the relevant tests.
 - For changes spanning multiple layers (e.g., Rust/Swift + Sidecar + Panel/i18n + MCP):
@@ -82,7 +82,7 @@ Always distinguish between improving Jarvis itself and working on another projec
 
 ## 5. Required Summary Lines
 
-When finishing a self-improvement edit turn inside `jarvis-antigravity`, always conclude with two concise one-sentence summary lines (used for post-restart spoken confirmation):
+When finishing a self-improvement edit turn inside `jarvis`, always conclude with two concise one-sentence summary lines (used for post-restart spoken confirmation):
 
 ```text
 SUMMARY_PT: <resumo curto em 1 frase em português do que foi alterado>

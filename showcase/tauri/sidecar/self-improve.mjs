@@ -17,7 +17,7 @@ import path from 'node:path';
 import { agyError, resolveAgy } from './antigravity.mjs';
 import { DATA_DIR } from './datadir.mjs';
 
-export const DEFAULT_JARVIS_REPO = '/Users/eduardocarezia/Applications/Apps/jarvis-antigravity';
+export const DEFAULT_JARVIS_REPO = '/Users/eduardocarezia/Applications/Apps/jarvis';
 export const PENDING_UPDATE_FILE = 'pending-update-report.json';
 export const EXPECTED_CERT_AUTHORITY = 'Jarvis Self-Signed';
 export const EXPECTED_CERT_SHA1 = '936660E63DEBE69BCF07DA3E2B20966D02B1165C';
